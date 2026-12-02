@@ -58,8 +58,16 @@ class _StockInputPageState extends State<StockInputPage>
       _errorMessage = null;
     });
 
-    // Pemicu sinkronisasi pending stock entries jika server utama aktif
-    unawaited(PendingStockSyncService.syncPendingStockEntries());
+    // Pastikan cache di-reset dan antrean stok/transaksi offline/Supabase tersinkronkan lebih dulu
+    StockApiService.invalidateCache();
+    try {
+      await PendingStockSyncService.syncPendingStockEntries()
+          .timeout(const Duration(seconds: 4));
+    } catch (_) {}
+    try {
+      await SupabaseSyncService.syncSupabaseTransactionsToServer()
+          .timeout(const Duration(seconds: 4));
+    } catch (_) {}
 
     try {
       final results = await Future.wait([

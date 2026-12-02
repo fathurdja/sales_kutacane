@@ -458,6 +458,11 @@ class _TransactionInputPageState extends State<TransactionInputPage> {
   Future<void> _saveToSupabase(Transaction transaction) async {
     final supabase = Supabase.instance.client;
     final user = AuthService.currentUser;
+    final effectiveSalesName =
+        (transaction.userName != null && transaction.userName!.trim().isNotEmpty)
+            ? transaction.userName!.trim()
+            : (user?.name ?? 'Admin');
+
     await supabase.from('transaksi').upsert({
       'id_transaksi': transaction.id_transaksi,
       'customer_name': transaction.customerName,
@@ -466,7 +471,7 @@ class _TransactionInputPageState extends State<TransactionInputPage> {
       'total': transaction.total.toInt(),
       'status': _paymentStatus,
       'is_backup': true,
-      'sales_name': user?.name ?? 'Admin',
+      'sales_name': effectiveSalesName,
     }, onConflict: 'id_transaksi');
 
     final itemsJson = transaction.items
@@ -485,8 +490,14 @@ class _TransactionInputPageState extends State<TransactionInputPage> {
         )
         .toList();
 
+    // Hapus item lama milik id_transaksi ini terlebih dahulu agar tidak terduplikasi saat retry
+    await supabase
+        .from('transaksi_items')
+        .delete()
+        .eq('id_transaksi', transaction.id_transaksi);
+
     if (itemsJson.isNotEmpty) {
-      await supabase.from('transaksi_items').upsert(itemsJson);
+      await supabase.from('transaksi_items').insert(itemsJson);
     }
   }
 
@@ -776,16 +787,69 @@ class _TransactionInputPageState extends State<TransactionInputPage> {
       debugPrint("Server utama gagal ($e). Mencoba ke Supabase...");
       // 2. Coba simpan ke server cadangan Supabase jika online
       try {
-        await _saveToSupabase(transaction);
-        // Kurangi stok di Supabase munit agar sinkron untuk semua user (dengan pelindung error)
+        // Cek apakah ID transaksi sudah dipakai di Supabase:
+        // - Jika sama persis (retry nota kita sendiri), jangan decrement munit lagi.
+        // - Jika berbeda konsumen/sales (tabrakan ID offline antar sales!), alihkan ke ID baru.
+        bool alreadyInSupabase = false;
         try {
-          await SupabaseSyncService.decrementSupabaseStock(transaction.items);
-        } catch (decErr) {
-          debugPrint("Gagal decrement stock Supabase: $decErr");
+          final existingSb = await Supabase.instance.client
+              .from('transaksi')
+              .select('id_transaksi, customer_name, sales_name, total')
+              .eq('id_transaksi', transaction.id_transaksi)
+              .maybeSingle();
+          if (existingSb != null) {
+            final sbCust = (existingSb['customer_name'] ?? '').toString().trim().toLowerCase();
+            final txCust = transaction.customerName.trim().toLowerCase();
+            final sbSales = (existingSb['sales_name'] ?? '').toString().trim().toLowerCase();
+            final txSales = (transaction.userName ?? AuthService.currentUser?.name ?? '').trim().toLowerCase();
+            final diffOwner = sbSales.isNotEmpty && txSales.isNotEmpty && sbSales != txSales;
+            final diffCust = sbCust.isNotEmpty && txCust.isNotEmpty && sbCust != txCust;
+
+            if (diffOwner || diffCust) {
+              final prefix = 'Trx-${DateFormat('yyyyMMdd').format(transaction.date)}-';
+              final Set<String> usedIds = {transaction.id_transaksi};
+              try {
+                final sbIdsRes = await Supabase.instance.client
+                    .from('transaksi')
+                    .select('id_transaksi')
+                    .like('id_transaksi', '$prefix%');
+                for (final r in (sbIdsRes as List)) {
+                  final idStr = (r['id_transaksi'] ?? '').toString().trim();
+                  if (idStr.isNotEmpty) usedIds.add(idStr);
+                }
+              } catch (_) {}
+              try {
+                final localPending = await OfflineSyncService.getPendingTransactions();
+                for (final p in localPending) {
+                  if (p.id_transaksi.startsWith(prefix)) usedIds.add(p.id_transaksi);
+                }
+              } catch (_) {}
+              final bumpedId = OfflineSyncService.generateNextTransactionId(transaction.date, usedIds);
+              transaction.id_transaksi = bumpedId;
+              _transactionId = bumpedId;
+              alreadyInSupabase = false;
+              debugPrint('Tabrakan ID di Supabase terdeteksi, nota dialihkan ke $bumpedId');
+            } else {
+              alreadyInSupabase = true;
+            }
+          }
+        } catch (_) {}
+
+        await _saveToSupabase(transaction);
+        // Kurangi stok di Supabase munit agar sinkron untuk semua user (hanya jika belum terpotong sebelumnya)
+        if (!alreadyInSupabase) {
+          try {
+            await SupabaseSyncService.decrementSupabaseStock(transaction.items);
+          } catch (decErr) {
+            debugPrint("Gagal decrement stock Supabase: $decErr");
+          }
         }
-        // Simpan juga ke antrean lokal HP sebagai cadangan ganda
+        // Simpan juga ke antrean lokal HP sebagai cadangan bila dibuka tanpa internet (ditandai savedToSupabase: true)
         transaction.isOffline = true;
-        await OfflineSyncService.saveOfflineTransaction(transaction);
+        await OfflineSyncService.saveOfflineTransaction(
+          transaction,
+          savedToSupabase: true,
+        );
         await _decrementLocalStock(transaction.items);
         return SaveDestination.supabaseBackup;
       } catch (supabaseError) {
@@ -917,6 +981,7 @@ class _TransactionInputPageState extends State<TransactionInputPage> {
   }
 
   Future<void> _saveTransaction() async {
+    if (_isSaving) return;
     if (!_formKey.currentState!.validate()) return;
     _formKey.currentState!.save();
 

@@ -9,11 +9,13 @@ import 'package:kasir_kutacane/models/transaction.dart';
 import 'package:kasir_kutacane/models/user_model.dart';
 import 'package:kasir_kutacane/pages/customer_report_page.dart';
 import 'package:kasir_kutacane/pages/pelunasan_page.dart';
+import 'package:kasir_kutacane/pages/stock_flow_report_page.dart';
 import 'package:kasir_kutacane/pages/transactionDetail.dart';
 import 'package:kasir_kutacane/services/auth_service.dart';
 import 'package:kasir_kutacane/services/offline_sync_service.dart';
 import 'package:kasir_kutacane/services/pelunasan_history_service.dart';
 import 'package:kasir_kutacane/services/printAll.dart';
+import 'package:kasir_kutacane/services/supabase_sync_service.dart';
 import 'package:kasir_kutacane/theme/app_theme.dart';
 import 'package:kasir_kutacane/widgets/app_widgets.dart';
 import 'package:path_provider/path_provider.dart';
@@ -21,7 +23,207 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
+
+/// Ringkasan kuantitas dan produk terjual per Sales untuk pengecekan fisik/armada
+class SalesProductSummary {
+  final int? userId;
+  final String salesName;
+  int galonQty;
+  int galonBonus;
+  int botol600Qty;
+  int botol600Bonus;
+  int botol1500Qty;
+  int botol1500Bonus;
+  int gelasQty;
+  int gelasBonus;
+  int lainnyaQty;
+  int lainnyaBonus;
+  int totalNota;
+  double totalNominal;
+  final Map<String, int> itemQuantities;
+  final Map<String, int> itemBonuses;
+
+  SalesProductSummary({
+    required this.userId,
+    required this.salesName,
+    this.galonQty = 0,
+    this.galonBonus = 0,
+    this.botol600Qty = 0,
+    this.botol600Bonus = 0,
+    this.botol1500Qty = 0,
+    this.botol1500Bonus = 0,
+    this.gelasQty = 0,
+    this.gelasBonus = 0,
+    this.lainnyaQty = 0,
+    this.lainnyaBonus = 0,
+    this.totalNota = 0,
+    this.totalNominal = 0.0,
+    Map<String, int>? itemQuantities,
+    Map<String, int>? itemBonuses,
+  })  : itemQuantities = itemQuantities ?? {},
+        itemBonuses = itemBonuses ?? {};
+
+  int get totalQty =>
+      galonQty + botol600Qty + botol1500Qty + gelasQty + lainnyaQty;
+  int get totalBonus =>
+      galonBonus + botol600Bonus + botol1500Bonus + gelasBonus + lainnyaBonus;
+}
+
+/// Ringkasan lengkap riwayat transaksi & item yang dibeli per Pelanggan
+class CustomerProductRecap {
+  final String customerName;
+  final String alamat;
+  final List<Transaction> transactions;
+  int totalNota;
+  int notaBon;
+  int notaLunas;
+  int notaQris;
+  int totalQty;
+  int totalBonus;
+  double totalOmzet;
+  double totalBon;
+  double totalLunas;
+  final Map<String, int> itemQuantities;
+  final Map<String, int> itemBonuses;
+
+  CustomerProductRecap({
+    required this.customerName,
+    this.alamat = '',
+    List<Transaction>? transactions,
+    this.totalNota = 0,
+    this.notaBon = 0,
+    this.notaLunas = 0,
+    this.notaQris = 0,
+    this.totalQty = 0,
+    this.totalBonus = 0,
+    this.totalOmzet = 0.0,
+    this.totalBon = 0.0,
+    this.totalLunas = 0.0,
+    Map<String, int>? itemQuantities,
+    Map<String, int>? itemBonuses,
+  })  : transactions = transactions ?? [],
+        itemQuantities = itemQuantities ?? {},
+        itemBonuses = itemBonuses ?? {};
+
+  DateTime? get latestDate =>
+      transactions.isEmpty ? null : transactions.first.date;
+
+  bool get hasBon => notaBon > 0 || totalBon > 0;
+}
+
+class DailyReportCustomerRecapHelper {
+  /// Mengelompokkan daftar transaksi menjadi rekap per pelanggan lengkap dengan rincian per transaksi.
+  /// [statusFilter]: `'SEMUA'`, `'ADA_BON'` (pelanggan yang punya nota BON, tampil semua notanya),
+  /// `'BON_ONLY'` (hanya transaksi BON), `'LUNAS_ONLY'` (hanya transaksi lunas/QRIS).
+  static List<CustomerProductRecap> buildCustomerRecaps(
+    List<Transaction> transactions, {
+    String searchQuery = '',
+    String statusFilter = 'SEMUA',
+  }) {
+    final Map<String, List<Transaction>> groupedRaw = {};
+    final Map<String, String> displayNameMap = {};
+    final Map<String, String> addressMap = {};
+
+    for (final trx in transactions) {
+      final rawCust = trx.customerName.trim();
+      final displayCust = rawCust.isNotEmpty ? rawCust : 'Pelanggan Umum';
+      final key = displayCust.toLowerCase();
+
+      groupedRaw.putIfAbsent(key, () => []).add(trx);
+      displayNameMap.putIfAbsent(key, () => displayCust);
+      if (trx.alamat.trim().isNotEmpty && !addressMap.containsKey(key)) {
+        addressMap[key] = trx.alamat.trim();
+      }
+    }
+
+    final query = searchQuery.trim().toLowerCase();
+    final List<CustomerProductRecap> result = [];
+
+    for (final entry in groupedRaw.entries) {
+      final key = entry.key;
+      final customerName = displayNameMap[key]!;
+      final alamat = addressMap[key] ?? '';
+      final allCustTrx = List<Transaction>.from(entry.value)
+        ..sort((a, b) => b.date.compareTo(a.date));
+
+      if (query.isNotEmpty) {
+        final nameMatch = customerName.toLowerCase().contains(query);
+        final addrMatch = alamat.toLowerCase().contains(query);
+        final idMatch = allCustTrx
+            .any((t) => t.id_transaksi.toLowerCase().contains(query));
+        if (!nameMatch && !addrMatch && !idMatch) continue;
+      }
+
+      if (statusFilter == 'ADA_BON' && !allCustTrx.any((t) => t.isBon)) {
+        continue;
+      }
+
+      final List<Transaction> selectedTrx;
+      if (statusFilter == 'BON_ONLY') {
+        selectedTrx = allCustTrx.where((t) => t.isBon).toList();
+      } else if (statusFilter == 'LUNAS_ONLY') {
+        selectedTrx = allCustTrx.where((t) => !t.isBon).toList();
+      } else {
+        selectedTrx = allCustTrx;
+      }
+
+      if (selectedTrx.isEmpty) continue;
+
+      final recap = CustomerProductRecap(
+        customerName: customerName,
+        alamat: alamat,
+        transactions: selectedTrx,
+      );
+
+      for (final trx in selectedTrx) {
+        recap.totalNota += 1;
+        recap.totalOmzet += trx.total;
+        if (trx.isBon) {
+          recap.notaBon += 1;
+          recap.totalBon += trx.total;
+        } else {
+          recap.totalLunas += trx.total;
+          if (trx.isQris) {
+            recap.notaQris += 1;
+          } else {
+            recap.notaLunas += 1;
+          }
+        }
+
+        for (final item in trx.items) {
+          final qty = item.quantity;
+          final bonus = item.bonus;
+          recap.totalQty += qty;
+          recap.totalBonus += bonus;
+
+          final itemName = item.name.trim().isNotEmpty
+              ? item.name.trim()
+              : (item.tyunit?.trim().isNotEmpty == true ? item.tyunit! : 'Item');
+          recap.itemQuantities[itemName] =
+              (recap.itemQuantities[itemName] ?? 0) + qty;
+          if (bonus > 0) {
+            recap.itemBonuses[itemName] =
+                (recap.itemBonuses[itemName] ?? 0) + bonus;
+          }
+        }
+      }
+
+      result.add(recap);
+    }
+
+    result.sort((a, b) {
+      final dateA = a.latestDate;
+      final dateB = b.latestDate;
+      if (dateA != null && dateB != null) {
+        final cmp = dateB.compareTo(dateA);
+        if (cmp != 0) return cmp;
+      }
+      return b.totalOmzet.compareTo(a.totalOmzet);
+    });
+
+    return result;
+  }
+}
 
 class DailyReportDetailPage extends StatefulWidget {
   final DateTime selectedDate;
@@ -42,6 +244,12 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
   UserModel? _currentUser;
   List<UserModel> _salesUsers = [];
   int? _selectedSalesUserId;
+  final Set<String> _expandedSales = {};
+  int _activeReportTab = 0; // 0: Harian & Sales, 1: Rekap Pelanggan
+  final TextEditingController _customerSearchCtrl = TextEditingController();
+  String _customerStatusFilter = 'SEMUA'; // 'SEMUA', 'ADA_BON', 'BON_ONLY', 'LUNAS_ONLY'
+  bool _customerAllDates = true;
+  final Set<String> _expandedCustomers = {};
 
   bool get _isAdmin => _currentUser?.isUserAdmin ?? false;
 
@@ -51,6 +259,12 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
     _currentDate = widget.selectedDate;
     _loadCurrentUser();
     _fetchTransactions();
+  }
+
+  @override
+  void dispose() {
+    _customerSearchCtrl.dispose();
+    super.dispose();
   }
 
   Future<void> _loadCurrentUser() async {
@@ -79,6 +293,8 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
 
   Future<void> _fetchTransactions() async {
     setState(() => _loading = true);
+    final currentUser = _currentUser ?? await AuthService.getCurrentUser();
+    final isAdmin = currentUser?.isUserAdmin ?? false;
     try {
       final headers = await AuthService.getAuthHeaders();
       final url = ApiConfig.transaksiUri;
@@ -99,6 +315,14 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
         throw Exception("Server error (${response.statusCode})");
       }
 
+      if (!isAdmin && currentUser != null) {
+        loaded = OfflineSyncService.filterTransactionsForUser(
+          loaded,
+          currentUser,
+          currentUserOnly: true,
+        );
+      }
+
       // Sinkronkan status pelunasan dengan PelunasanHistoryService
       final historyMap = await PelunasanHistoryService.loadHistory();
       for (final t in loaded) {
@@ -111,13 +335,30 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
         }
       }
 
-      // Gabungkan juga dengan transaksi offline lokal jika ada
-      final pending = await OfflineSyncService.getPendingTransactions();
+      // Gabungkan juga dengan transaksi offline lokal milik user aktif
+      final pending = await OfflineSyncService.getPendingTransactions(
+        currentUserOnly: !isAdmin,
+        filterUser: !isAdmin ? currentUser : null,
+      );
       for (final p in pending) {
-        if (!loaded.any((t) => t.id_transaksi == p.id_transaksi)) {
+        if (!loaded.any((t) => OfflineSyncService.isSameTransaction(t, p))) {
           p.isOffline = true;
           loaded.insert(0, p);
         }
+      }
+
+      // Khusus Admin: ikut tampilkan nota Supabase Sales yang belum tersinkron dari HP sales masing-masing
+      if (isAdmin) {
+        try {
+          final sbList = await SupabaseSyncService.fetchTransactionsFromSupabase(
+            currentUserOnly: false,
+          );
+          for (final sup in sbList) {
+            if (!loaded.any((t) => OfflineSyncService.isSameTransaction(t, sup))) {
+              loaded.insert(0, sup);
+            }
+          }
+        } catch (_) {}
       }
 
       if (!mounted) return;
@@ -129,15 +370,9 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
     } catch (e) {
       debugPrint("Gagal memuat transaksi utama ($e), mencoba cadangan Supabase/offline...");
       try {
-        final supabase = Supabase.instance.client;
-        final res = await supabase
-            .from('transaksi')
-            .select('*')
-            .order('tanggal', ascending: false);
-
-        final loaded = (res as List)
-            .map((json) => Transaction.fromJson(json as Map<String, dynamic>))
-            .toList();
+        final loaded = await SupabaseSyncService.fetchTransactionsFromSupabase(
+          currentUserOnly: !isAdmin,
+        );
 
         final historyMap = await PelunasanHistoryService.loadHistory();
         for (final t in loaded) {
@@ -150,9 +385,12 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
           }
         }
 
-        final pending = await OfflineSyncService.getPendingTransactions();
+        final pending = await OfflineSyncService.getPendingTransactions(
+          currentUserOnly: !isAdmin,
+          filterUser: !isAdmin ? currentUser : null,
+        );
         for (final p in pending) {
-          if (!loaded.any((t) => t.id_transaksi == p.id_transaksi)) {
+          if (!loaded.any((t) => OfflineSyncService.isSameTransaction(t, p))) {
             p.isOffline = true;
             loaded.insert(0, p);
           }
@@ -178,12 +416,19 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
   }
 
   void _applyDateFilter() {
-    // Item 4: Jika sales, kunci selalu ke tanggal hari ini (All Time ditutup)
+    // Item 4: Jika sales, kunci selalu ke tanggal hari ini (All Time ditutup) & pastikan terisolasi
     if (!_isAdmin) {
       _isAllDates = false;
       final now = DateTime.now();
       final todayStr = DateFormat('yyyy-MM-dd').format(now);
-      _filteredTransactions = _allTransactions.where((trx) {
+      final userScoped = (_currentUser != null)
+          ? OfflineSyncService.filterTransactionsForUser(
+              _allTransactions,
+              _currentUser,
+              currentUserOnly: true,
+            )
+          : _allTransactions;
+      _filteredTransactions = userScoped.where((trx) {
         return DateFormat('yyyy-MM-dd').format(trx.date) == todayStr;
       }).toList()
         ..sort((a, b) => b.date.compareTo(a.date));
@@ -229,6 +474,86 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
     if (picked != null) {
       _onDateSelected(picked);
     }
+  }
+
+  /// Menghitung akumulasi kuantitas produk terjual per Sales
+  List<SalesProductSummary> _calculateSalesProductSummaries(
+      List<Transaction> transactions) {
+    final Map<String, SalesProductSummary> map = {};
+
+    for (final trx in transactions) {
+      final key = trx.userId != null
+          ? 'user_${trx.userId}'
+          : (trx.userName?.trim().isNotEmpty == true
+              ? trx.userName!.trim()
+              : 'Admin / Kasir');
+
+      String name = trx.userName ?? '';
+      if (name.isEmpty && trx.userId != null) {
+        final found = _salesUsers.where((u) => u.id == trx.userId).firstOrNull;
+        name = found?.name ?? 'Sales #${trx.userId}';
+      }
+      if (name.isEmpty) {
+        name = 'Admin / Kasir';
+      }
+
+      final summary = map.putIfAbsent(
+        key,
+        () => SalesProductSummary(
+          userId: trx.userId,
+          salesName: name,
+        ),
+      );
+
+      summary.totalNota += 1;
+      summary.totalNominal += trx.total;
+
+      for (final item in trx.items) {
+        final kelompok = StockFlowReportPage.resolveCommodityKelompok(
+          tyunit: item.tyunit,
+          itemName: item.name,
+        );
+
+        final qty = item.quantity;
+        final bonus = item.bonus;
+
+        switch (kelompok) {
+          case 'GALON':
+            summary.galonQty += qty;
+            summary.galonBonus += bonus;
+            break;
+          case 'BOTOL_600':
+            summary.botol600Qty += qty;
+            summary.botol600Bonus += bonus;
+            break;
+          case 'BOTOL_1500':
+            summary.botol1500Qty += qty;
+            summary.botol1500Bonus += bonus;
+            break;
+          case 'GELAS':
+            summary.gelasQty += qty;
+            summary.gelasBonus += bonus;
+            break;
+          default:
+            summary.lainnyaQty += qty;
+            summary.lainnyaBonus += bonus;
+            break;
+        }
+
+        final itemName =
+            item.name.trim().isNotEmpty ? item.name.trim() : 'Item';
+        summary.itemQuantities[itemName] =
+            (summary.itemQuantities[itemName] ?? 0) + qty;
+        if (bonus > 0) {
+          summary.itemBonuses[itemName] =
+              (summary.itemBonuses[itemName] ?? 0) + bonus;
+        }
+      }
+    }
+
+    final list = map.values.toList();
+    list.sort((a, b) => b.totalQty.compareTo(a.totalQty));
+    return list;
   }
 
   List<Transaction> get _lunasTransactions =>
@@ -297,6 +622,33 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
     final totalQris = qrisList.fold(0.0, (sum, trx) => sum + trx.total);
     final totalBon = bonList.fold(0.0, (sum, trx) => sum + trx.total);
     final totalDaily = transactions.fold(0.0, (sum, trx) => sum + trx.total);
+
+    final salesSummaries = _calculateSalesProductSummaries(transactions);
+    int pdfTotalGalon = 0;
+    int pdfTotalGalonBonus = 0;
+    int pdfTotalBotol600 = 0;
+    int pdfTotalBotol600Bonus = 0;
+    int pdfTotalBotol1500 = 0;
+    int pdfTotalBotol1500Bonus = 0;
+    int pdfTotalGelas = 0;
+    int pdfTotalGelasBonus = 0;
+    int pdfTotalAllQty = 0;
+    int pdfTotalAllBonus = 0;
+    double pdfTotalAllNominal = 0.0;
+
+    for (final s in salesSummaries) {
+      pdfTotalGalon += s.galonQty;
+      pdfTotalGalonBonus += s.galonBonus;
+      pdfTotalBotol600 += s.botol600Qty;
+      pdfTotalBotol600Bonus += s.botol600Bonus;
+      pdfTotalBotol1500 += s.botol1500Qty;
+      pdfTotalBotol1500Bonus += s.botol1500Bonus;
+      pdfTotalGelas += s.gelasQty;
+      pdfTotalGelasBonus += s.gelasBonus;
+      pdfTotalAllQty += s.totalQty;
+      pdfTotalAllBonus += s.totalBonus;
+      pdfTotalAllNominal += s.totalNominal;
+    }
 
     pdf.addPage(
       pw.MultiPage(
@@ -392,6 +744,105 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
                 ],
               ),
             ),
+
+            // KOTAK REKAP PRODUK TERJUAL PER SALES (CEK FISIK & ARMADA)
+            if (salesSummaries.isNotEmpty) ...[
+              pw.Container(
+                margin: const pw.EdgeInsets.only(bottom: 14),
+                padding: const pw.EdgeInsets.all(10),
+                decoration: pw.BoxDecoration(
+                  color: PdfColors.white,
+                  borderRadius: pw.BorderRadius.circular(6),
+                  border: pw.Border.all(color: PdfColors.grey300),
+                ),
+                child: pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  children: [
+                    pw.Row(
+                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                      children: [
+                        pw.Text(
+                          "REKAP PRODUK TERJUAL PER SALES (CEK FISIK ARMADA)",
+                          style: pw.TextStyle(
+                            fontSize: 10,
+                            fontWeight: pw.FontWeight.bold,
+                            color: PdfColors.blueGrey800,
+                          ),
+                        ),
+                        pw.Text(
+                          "Total: $pdfTotalAllQty Unit/Dus${pdfTotalAllBonus > 0 ? ' (+$pdfTotalAllBonus bns)' : ''}",
+                          style: pw.TextStyle(
+                            fontSize: 9,
+                            fontWeight: pw.FontWeight.bold,
+                            color: PdfColors.blueGrey800,
+                          ),
+                        ),
+                      ],
+                    ),
+                    pw.SizedBox(height: 6),
+                    pw.TableHelper.fromTextArray(
+                      headers: [
+                        'Sales',
+                        'Galon',
+                        'Botol 600',
+                        'Botol 1,5L',
+                        'Gelas',
+                        'Total Qty',
+                        'Total Omzet',
+                      ],
+                      data: [
+                        ...salesSummaries.map((s) => [
+                          s.salesName,
+                          "${s.galonQty}${s.galonBonus > 0 ? ' (+${s.galonBonus})' : ''}",
+                          "${s.botol600Qty}${s.botol600Bonus > 0 ? ' (+${s.botol600Bonus})' : ''}",
+                          "${s.botol1500Qty}${s.botol1500Bonus > 0 ? ' (+${s.botol1500Bonus})' : ''}",
+                          "${s.gelasQty}${s.gelasBonus > 0 ? ' (+${s.gelasBonus})' : ''}",
+                          "${s.totalQty}${s.totalBonus > 0 ? ' (+${s.totalBonus})' : ''}",
+                          currencyFormat.format(s.totalNominal),
+                        ]),
+                        [
+                          'TOTAL SEMUA',
+                          pdfTotalGalonBonus > 0
+                              ? '$pdfTotalGalon (+$pdfTotalGalonBonus)'
+                              : '$pdfTotalGalon',
+                          pdfTotalBotol600Bonus > 0
+                              ? '$pdfTotalBotol600 (+$pdfTotalBotol600Bonus)'
+                              : '$pdfTotalBotol600',
+                          pdfTotalBotol1500Bonus > 0
+                              ? '$pdfTotalBotol1500 (+$pdfTotalBotol1500Bonus)'
+                              : '$pdfTotalBotol1500',
+                          pdfTotalGelasBonus > 0
+                              ? '$pdfTotalGelas (+$pdfTotalGelasBonus)'
+                              : '$pdfTotalGelas',
+                          pdfTotalAllBonus > 0
+                              ? '$pdfTotalAllQty (+$pdfTotalAllBonus)'
+                              : '$pdfTotalAllQty',
+                          currencyFormat.format(pdfTotalAllNominal),
+                        ],
+                      ],
+                      headerStyle: pw.TextStyle(
+                        fontSize: 8.5,
+                        fontWeight: pw.FontWeight.bold,
+                        color: PdfColors.white,
+                      ),
+                      headerDecoration: const pw.BoxDecoration(color: PdfColors.blueGrey700),
+                      cellStyle: const pw.TextStyle(fontSize: 8),
+                      cellAlignment: pw.Alignment.centerLeft,
+                      cellAlignments: {
+                        1: pw.Alignment.centerRight,
+                        2: pw.Alignment.centerRight,
+                        3: pw.Alignment.centerRight,
+                        4: pw.Alignment.centerRight,
+                        5: pw.Alignment.centerRight,
+                        6: pw.Alignment.centerRight,
+                      },
+                      border: pw.TableBorder.all(color: PdfColors.grey300, width: 0.5),
+                      cellPadding: const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 3.5),
+                    ),
+                  ],
+                ),
+              ),
+            ],
 
             ...transactions.map(
               (trx) => pw.Container(
@@ -538,6 +989,18 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
       buffer.writeln("TOTAL PIUTANG BON (TANGGAL INI),,,,,$_omzetBon,(${_bonTransactions.length} Nota Bon)");
       buffer.writeln("TOTAL PIUTANG BON BERJALAN (MONITORING BON),,,,,$_totalPiutangBonBerjalan,(${_allActiveBonTransactions.length} Nota Bon Aktif)");
       buffer.writeln("TOTAL KESELURUHAN OMZET,,,,,$_totalKeseluruhan,(${_filteredTransactions.length} Total Nota)");
+
+      final csvSalesSummaries = _calculateSalesProductSummaries(exportList);
+      if (csvSalesSummaries.isNotEmpty) {
+        buffer.writeln("");
+        buffer.writeln("REKAP PRODUK TERJUAL PER SALES (FISIK & ARMADA),,,,,,,,,");
+        buffer.writeln("Sales,Galon,Bonus Galon,Botol 600,Bonus 600,Botol 1.5L,Bonus 1.5L,Gelas,Bonus Gelas,Total Qty,Total Nota,Total Omzet");
+        for (final s in csvSalesSummaries) {
+          buffer.writeln(
+            '"${s.salesName}",${s.galonQty},${s.galonBonus},${s.botol600Qty},${s.botol600Bonus},${s.botol1500Qty},${s.botol1500Bonus},${s.gelasQty},${s.gelasBonus},${s.totalQty},${s.totalNota},${s.totalNominal}',
+          );
+        }
+      }
 
       await file.writeAsString(buffer.toString());
 
@@ -749,14 +1212,119 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
                 ),
               ),
 
+            // Tab Switcher: Harian & Sales vs Rekap Pelanggan
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                AppSpacing.screenMargin,
+                8,
+                AppSpacing.screenMargin,
+                4,
+              ),
+              child: Container(
+                padding: const EdgeInsets.all(4),
+                decoration: BoxDecoration(
+                  color: AppColors.surface,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppColors.surfaceBorder),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(9),
+                        onTap: () => setState(() => _activeReportTab = 0),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(vertical: 9),
+                          decoration: BoxDecoration(
+                            color: _activeReportTab == 0
+                                ? AppColors.primary
+                                : Colors.transparent,
+                            borderRadius: BorderRadius.circular(9),
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                Icons.assessment_outlined,
+                                size: 16,
+                                color: _activeReportTab == 0
+                                    ? Colors.white
+                                    : AppColors.textSecondary,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                'Harian & Sales',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: _activeReportTab == 0
+                                      ? Colors.white
+                                      : AppColors.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(9),
+                        onTap: () => setState(() => _activeReportTab = 1),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(vertical: 9),
+                          decoration: BoxDecoration(
+                            color: _activeReportTab == 1
+                                ? AppColors.primary
+                                : Colors.transparent,
+                            borderRadius: BorderRadius.circular(9),
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                Icons.person_search_outlined,
+                                size: 16,
+                                color: _activeReportTab == 1
+                                    ? Colors.white
+                                    : AppColors.textSecondary,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                'Per Pelanggan',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: _activeReportTab == 1
+                                      ? Colors.white
+                                      : AppColors.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
             Expanded(
               child: _loading
                   ? const SkeletonList(count: 4)
-                  : ListView(
+                  : (_activeReportTab == 1
+                      ? _buildCustomerRecapTab(currencyFormat)
+                      : ListView(
                       padding: const EdgeInsets.all(AppSpacing.screenMargin),
                       children: [
                         // KARTU RINGKASAN OMZET (LUNAS, BON, & TOTAL KESELURUHAN)
                         _buildOmzetBreakdown(currencyFormat),
+
+                        const SizedBox(height: AppSpacing.md),
+
+                        // KARTU REKAP PRODUK TERJUAL PER SALES (CEK FISIK & ARMADA)
+                        _buildSalesProductBreakdown(currencyFormat),
 
                         const SizedBox(height: AppSpacing.lg),
 
@@ -884,7 +1452,7 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
 
                         const SizedBox(height: 40),
                       ],
-                    ),
+                    )),
             ),
           ],
         ),
@@ -1187,6 +1755,636 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
           ),
         ],
       ],
+    );
+  }
+
+  /// Widget Rekapitulasi Produk Terjual per Sales (Fisik Muatan Armada)
+  Widget _buildSalesProductBreakdown(NumberFormat currencyFormat) {
+    final summaries = _calculateSalesProductSummaries(_filteredTransactions);
+
+    int totalGalon = 0;
+    int totalGalonBonus = 0;
+    int totalBotol600 = 0;
+    int totalBotol600Bonus = 0;
+    int totalBotol1500 = 0;
+    int totalBotol1500Bonus = 0;
+    int totalGelas = 0;
+    int totalGelasBonus = 0;
+    int totalLainnya = 0;
+    int totalLainnyaBonus = 0;
+    int totalAllQty = 0;
+    int totalAllBonus = 0;
+
+    for (final s in summaries) {
+      totalGalon += s.galonQty;
+      totalGalonBonus += s.galonBonus;
+      totalBotol600 += s.botol600Qty;
+      totalBotol600Bonus += s.botol600Bonus;
+      totalBotol1500 += s.botol1500Qty;
+      totalBotol1500Bonus += s.botol1500Bonus;
+      totalGelas += s.gelasQty;
+      totalGelasBonus += s.gelasBonus;
+      totalLainnya += s.lainnyaQty;
+      totalLainnyaBonus += s.lainnyaBonus;
+      totalAllQty += s.totalQty;
+      totalAllBonus += s.totalBonus;
+    }
+
+    String cardTitle;
+    if (_isAdmin) {
+      if (_selectedSalesUserId != null) {
+        final selUser =
+            _salesUsers.where((u) => u.id == _selectedSalesUserId).firstOrNull;
+        cardTitle = 'Rekap Produk: ${selUser?.name ?? "Sales"}';
+      } else {
+        cardTitle = 'Rekap Produk Terjual per Sales';
+      }
+    } else {
+      cardTitle = 'Rekap Produk Terjual Hari Ini';
+    }
+
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(AppRadius.card),
+        border: Border.all(color: AppColors.surfaceBorder),
+        boxShadow: AppShadow.card,
+      ),
+      padding: const EdgeInsets.all(AppSpacing.md),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Header Kartu
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(7),
+                decoration: BoxDecoration(
+                  color: AppColors.primary.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(
+                  Icons.inventory_2_outlined,
+                  size: 18,
+                  color: AppColors.primary,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      cardTitle,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w800,
+                        color: AppColors.textPrimary,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 1),
+                    const Text(
+                      'Pengecekan fisik muatan & armada harian',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: AppColors.textSecondary,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                decoration: BoxDecoration(
+                  color: AppColors.primary.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(100),
+                  border: Border.all(
+                      color: AppColors.primary.withValues(alpha: 0.2)),
+                ),
+                child: Text(
+                  '$totalAllQty Unit${totalAllBonus > 0 ? " (+$totalAllBonus)" : ""}',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.primary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 12),
+
+          if (summaries.isEmpty) ...[
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              alignment: Alignment.center,
+              child: const Text(
+                'Tidak ada data barang terjual pada periode ini.',
+                style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
+              ),
+            ),
+          ] else ...[
+            // 1. RINGKASAN AKUMULASI KOMODITAS (SEMUA TOTAL)
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: AppColors.background,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: AppColors.surfaceBorder),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        _selectedSalesUserId != null
+                            ? 'TOTAL FISIK KELUAR (SALES INI)'
+                            : 'TOTAL FISIK KELUAR SEMUA ARMADA',
+                        style: const TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.textSecondary,
+                          letterSpacing: 0.3,
+                        ),
+                      ),
+                      Text(
+                        '${_filteredTransactions.length} Nota',
+                        style: const TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  // Row 4 Komoditas Utama
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _buildCommodityPill(
+                          label: 'Galon',
+                          qty: totalGalon,
+                          bonus: totalGalonBonus,
+                          color: const Color(0xFF0288D1),
+                          bgColor: const Color(0xFFE1F5FE),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: _buildCommodityPill(
+                          label: 'Botol 600',
+                          qty: totalBotol600,
+                          bonus: totalBotol600Bonus,
+                          color: const Color(0xFF2E7D32),
+                          bgColor: const Color(0xFFE8F5E9),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: _buildCommodityPill(
+                          label: 'Botol 1,5L',
+                          qty: totalBotol1500,
+                          bonus: totalBotol1500Bonus,
+                          color: const Color(0xFFE65100),
+                          bgColor: const Color(0xFFFFF3E0),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: _buildCommodityPill(
+                          label: 'Gelas',
+                          qty: totalGelas,
+                          bonus: totalGelasBonus,
+                          color: const Color(0xFF6A1B9A),
+                          bgColor: const Color(0xFFF3E5F5),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (totalLainnya > 0) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      '• Produk Lainnya: $totalLainnya unit${totalLainnyaBonus > 0 ? " (+$totalLainnyaBonus bns)" : ""}',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 12),
+
+            // 2. BREAKDOWN PER SALES
+            ListView.separated(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: summaries.length,
+              separatorBuilder: (_, __) => const SizedBox(height: 10),
+              itemBuilder: (context, index) {
+                final s = summaries[index];
+                final isExpanded = _expandedSales.contains(s.salesName);
+
+                return Container(
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: _selectedSalesUserId == s.userId && s.userId != null
+                          ? AppColors.primary
+                          : AppColors.surfaceBorder,
+                      width: _selectedSalesUserId == s.userId && s.userId != null
+                          ? 1.5
+                          : 1,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.03),
+                        blurRadius: 4,
+                        offset: const Offset(0, 1.5),
+                      ),
+                    ],
+                  ),
+                  padding: const EdgeInsets.all(11),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Baris Info Sales
+                      Row(
+                        children: [
+                          CircleAvatar(
+                            radius: 15,
+                            backgroundColor:
+                                AppColors.primary.withValues(alpha: 0.12),
+                            child: Text(
+                              s.salesName.isNotEmpty
+                                  ? s.salesName[0].toUpperCase()
+                                  : 'S',
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w800,
+                                color: AppColors.primary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  s.salesName,
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w800,
+                                    color: AppColors.textPrimary,
+                                  ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                const SizedBox(height: 1),
+                                Text(
+                                  _isAdmin
+                                      ? '${s.totalNota} Nota • ${currencyFormat.format(s.totalNominal)}'
+                                      : '${s.totalNota} Nota Transaksi',
+                                  style: const TextStyle(
+                                    fontSize: 10.5,
+                                    color: AppColors.textSecondary,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ],
+                            ),
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 7, vertical: 2.5),
+                            decoration: BoxDecoration(
+                              color: AppColors.primary.withValues(alpha: 0.08),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              '${s.totalQty} Terjual',
+                              style: const TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                color: AppColors.primary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+
+                      const SizedBox(height: 10),
+
+                      // Grid 4 Komoditas Sales Ini (Galon, Botol 600, Botol 1500, Gelas)
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _buildSalesItemBadge(
+                              title: 'Galon',
+                              qty: s.galonQty,
+                              bonus: s.galonBonus,
+                              color: const Color(0xFF0288D1),
+                              bgColor: const Color(0xFFE1F5FE),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: _buildSalesItemBadge(
+                              title: 'Btl 600',
+                              qty: s.botol600Qty,
+                              bonus: s.botol600Bonus,
+                              color: const Color(0xFF2E7D32),
+                              bgColor: const Color(0xFFE8F5E9),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: _buildSalesItemBadge(
+                              title: 'Btl 1.5L',
+                              qty: s.botol1500Qty,
+                              bonus: s.botol1500Bonus,
+                              color: const Color(0xFFE65100),
+                              bgColor: const Color(0xFFFFF3E0),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: _buildSalesItemBadge(
+                              title: 'Gelas',
+                              qty: s.gelasQty,
+                              bonus: s.gelasBonus,
+                              color: const Color(0xFF6A1B9A),
+                              bgColor: const Color(0xFFF3E5F5),
+                            ),
+                          ),
+                        ],
+                      ),
+
+                      if (s.lainnyaQty > 0) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          '• Lainnya: ${s.lainnyaQty} unit${s.lainnyaBonus > 0 ? " (+${s.lainnyaBonus} bns)" : ""}',
+                          style: const TextStyle(
+                              fontSize: 10.5, color: AppColors.textSecondary),
+                        ),
+                      ],
+
+                      // Tombol Rincian Item (Expandable) & Filter
+                      const SizedBox(height: 8),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          InkWell(
+                            onTap: () {
+                              setState(() {
+                                if (isExpanded) {
+                                  _expandedSales.remove(s.salesName);
+                                } else {
+                                  _expandedSales.add(s.salesName);
+                                }
+                              });
+                            },
+                            borderRadius: BorderRadius.circular(6),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 4, vertical: 2),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    isExpanded
+                                        ? 'Tutup Rincian'
+                                        : 'Rincian Item (${s.itemQuantities.length})',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: Colors.blue.shade700,
+                                    ),
+                                  ),
+                                  Icon(
+                                    isExpanded
+                                        ? Icons.keyboard_arrow_up
+                                        : Icons.keyboard_arrow_down,
+                                    size: 16,
+                                    color: Colors.blue.shade700,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          if (_isAdmin &&
+                              _selectedSalesUserId == null &&
+                              s.userId != null)
+                            InkWell(
+                              onTap: () {
+                                setState(() {
+                                  _selectedSalesUserId = s.userId;
+                                  _applyDateFilter();
+                                });
+                              },
+                              borderRadius: BorderRadius.circular(6),
+                              child: const Padding(
+                                padding: EdgeInsets.symmetric(
+                                    horizontal: 6, vertical: 2),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.filter_alt_outlined,
+                                        size: 12, color: AppColors.primary),
+                                    SizedBox(width: 3),
+                                    Text(
+                                      'Filter Sales Ini',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppColors.primary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+
+                      // Daftar Rincian Varian Item jika di-expand
+                      if (isExpanded) ...[
+                        const SizedBox(height: 6),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: AppColors.background,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: AppColors.surfaceBorder),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: s.itemQuantities.entries.map((entry) {
+                              final bns = s.itemBonuses[entry.key] ?? 0;
+                              return Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 2),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        '• ${entry.key}',
+                                        style: const TextStyle(
+                                          fontSize: 11,
+                                          color: AppColors.textPrimary,
+                                        ),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                    Text(
+                                      '${entry.value} pcs${bns > 0 ? " (+$bns bonus)" : ""}',
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppColors.textPrimary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            }).toList(),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                );
+              },
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCommodityPill({
+    required String label,
+    required int qty,
+    required int bonus,
+    required Color color,
+    required Color bgColor,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: color.withValues(alpha: 0.25)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 9.5,
+              fontWeight: FontWeight.w700,
+              color: color,
+            ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 2),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              '$qty',
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w900,
+                color: color,
+              ),
+            ),
+          ),
+          if (bonus > 0)
+            Text(
+              '+$bonus bns',
+              style: TextStyle(
+                fontSize: 8.5,
+                fontWeight: FontWeight.w600,
+                color: color.withValues(alpha: 0.8),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSalesItemBadge({
+    required String title,
+    required int qty,
+    required int bonus,
+    required Color color,
+    required Color bgColor,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 5),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: color.withValues(alpha: 0.2)),
+      ),
+      child: Column(
+        children: [
+          Text(
+            title,
+            style: TextStyle(
+              fontSize: 9,
+              fontWeight: FontWeight.w700,
+              color: color,
+            ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 1),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              '$qty',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w900,
+                color: color,
+              ),
+            ),
+          ),
+          if (bonus > 0)
+            Text(
+              '+$bonus',
+              style: TextStyle(
+                fontSize: 8,
+                fontWeight: FontWeight.w700,
+                color: color,
+              ),
+            ),
+        ],
+      ),
     );
   }
 
@@ -1521,6 +2719,653 @@ class _DailyReportDetailPageState extends State<DailyReportDetailPage> {
           },
         ),
       ),
+    );
+  }
+
+  /// Tab Rekap Per Pelanggan: cari nama konsumen dan lihat seluruh transaksi (termasuk BON)
+  /// beserta detail barang & kuantitas yang dibeli per transaksi.
+  Widget _buildCustomerRecapTab(NumberFormat currencyFormat) {
+    final currencyNoDec =
+        NumberFormat.currency(locale: 'id_ID', symbol: 'Rp ', decimalDigits: 0);
+    final dateFmt = DateFormat('dd MMM yyyy, HH:mm');
+
+    // Terapkan filter Sales (jika Admin memilih sales) dan opsional filter tanggal
+    List<Transaction> sourceList = List<Transaction>.from(_allTransactions);
+    if (_isAdmin && _selectedSalesUserId != null) {
+      sourceList =
+          sourceList.where((t) => t.userId == _selectedSalesUserId).toList();
+    }
+    if (_isAdmin && !_isAllDates && !_customerAllDates) {
+      final dateStr = DateFormat('yyyy-MM-dd').format(_currentDate);
+      sourceList = sourceList
+          .where((t) => DateFormat('yyyy-MM-dd').format(t.date) == dateStr)
+          .toList();
+    }
+
+    final query = _customerSearchCtrl.text.trim();
+    final recaps = DailyReportCustomerRecapHelper.buildCustomerRecaps(
+      sourceList,
+      searchQuery: query,
+      statusFilter: _customerStatusFilter,
+    );
+
+    final totalCustomers = recaps.length;
+    final totalTransactions =
+        recaps.fold<int>(0, (sum, r) => sum + r.totalNota);
+    final totalOmzet = recaps.fold<double>(0.0, (sum, r) => sum + r.totalOmzet);
+    final totalBon = recaps.fold<double>(0.0, (sum, r) => sum + r.totalBon);
+    final autoExpandSearch = query.isNotEmpty && recaps.length <= 3;
+
+    return ListView(
+      padding: const EdgeInsets.all(AppSpacing.screenMargin),
+      children: [
+        // Search Box Pelanggan
+        TextField(
+          controller: _customerSearchCtrl,
+          onChanged: (_) => setState(() {}),
+          decoration: InputDecoration(
+            hintText: 'Cari konsumen / toko (cth: Konsumen A)...',
+            prefixIcon: const Icon(Icons.search_rounded),
+            suffixIcon: _customerSearchCtrl.text.isNotEmpty
+                ? IconButton(
+                    icon: const Icon(Icons.clear_rounded, size: 20),
+                    onPressed: () {
+                      _customerSearchCtrl.clear();
+                      setState(() {});
+                    },
+                  )
+                : null,
+            filled: true,
+            fillColor: AppColors.surface,
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(AppRadius.card),
+              borderSide: const BorderSide(color: AppColors.surfaceBorder),
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(AppRadius.card),
+              borderSide: const BorderSide(color: AppColors.surfaceBorder),
+            ),
+          ),
+        ),
+
+        const SizedBox(height: 10),
+
+        // Filter Chips Status + Periode
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              _customerChip('Semua (Lunas & BON)', 'SEMUA'),
+              const SizedBox(width: 6),
+              _customerChip('Punya BON', 'ADA_BON'),
+              const SizedBox(width: 6),
+              _customerChip('Hanya Nota BON', 'BON_ONLY'),
+              const SizedBox(width: 6),
+              _customerChip('Hanya Nota Lunas', 'LUNAS_ONLY'),
+              if (_isAdmin && !_isAllDates) ...[
+                const SizedBox(width: 6),
+                FilterChip(
+                  label: Text(
+                    _customerAllDates
+                        ? 'Semua Riwayat'
+                        : 'Tgl ${DateFormat('dd MMM').format(_currentDate)}',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                  selected: !_customerAllDates,
+                  onSelected: (_) {
+                    setState(() => _customerAllDates = !_customerAllDates);
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
+
+        const SizedBox(height: 10),
+
+        // Ringkasan Agregat Hasil Pencarian Pelanggan
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: AppColors.surface,
+            borderRadius: BorderRadius.circular(AppRadius.card),
+            border: Border.all(color: AppColors.surfaceBorder),
+            boxShadow: AppShadow.card,
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '$totalCustomers Pelanggan • $totalTransactions Transaksi',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Total Belanja: ${currencyNoDec.format(totalOmzet)}',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (totalBon > 0)
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: AppColors.error.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: AppColors.error.withValues(alpha: 0.3),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      const Text(
+                        'Total BON',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.error,
+                        ),
+                      ),
+                      Text(
+                        currencyNoDec.format(totalBon),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.error,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+
+        const SizedBox(height: 12),
+
+        if (recaps.isEmpty)
+          EmptyStateWidget(
+            icon: Icons.person_search_outlined,
+            title: 'Pelanggan Tidak Ditemukan',
+            subtitle: query.isNotEmpty
+                ? 'Tidak ada transaksi yang cocok dengan "$query".'
+                : 'Belum ada data transaksi pelanggan untuk ditampilkan.',
+          )
+        else
+          ...recaps.map((recap) {
+            final key = recap.customerName.toLowerCase();
+            final isExpanded =
+                autoExpandSearch || _expandedCustomers.contains(key);
+
+            return Container(
+              margin: const EdgeInsets.only(bottom: 10),
+              decoration: BoxDecoration(
+                color: AppColors.surface,
+                borderRadius: BorderRadius.circular(AppRadius.card),
+                border: Border.all(
+                  color: recap.hasBon
+                      ? AppColors.error.withValues(alpha: 0.35)
+                      : AppColors.surfaceBorder,
+                ),
+                boxShadow: AppShadow.card,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // Header Kartu Pelanggan
+                  InkWell(
+                    borderRadius: BorderRadius.circular(AppRadius.card),
+                    onTap: () {
+                      setState(() {
+                        if (_expandedCustomers.contains(key)) {
+                          _expandedCustomers.remove(key);
+                        } else {
+                          _expandedCustomers.add(key);
+                        }
+                      });
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              CircleAvatar(
+                                radius: 18,
+                                backgroundColor: recap.hasBon
+                                    ? AppColors.error.withValues(alpha: 0.12)
+                                    : AppColors.primary.withValues(alpha: 0.12),
+                                child: Text(
+                                  recap.customerName.isNotEmpty
+                                      ? recap.customerName[0].toUpperCase()
+                                      : '?',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    color: recap.hasBon
+                                        ? AppColors.error
+                                        : AppColors.primary,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      recap.customerName,
+                                      style: const TextStyle(
+                                        fontSize: 14.5,
+                                        fontWeight: FontWeight.w800,
+                                        color: AppColors.textPrimary,
+                                      ),
+                                    ),
+                                    if (recap.alamat.isNotEmpty)
+                                      Text(
+                                        recap.alamat,
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          color: AppColors.textSecondary,
+                                        ),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: recap.hasBon
+                                          ? AppColors.error.withValues(alpha: 0.12)
+                                          : AppColors.lunas.withValues(alpha: 0.12),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      recap.hasBon
+                                          ? 'BON ${recap.notaBon} Nota'
+                                          : 'LUNAS',
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w800,
+                                        color: recap.hasBon
+                                            ? AppColors.error
+                                            : AppColors.lunas,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Icon(
+                                    isExpanded
+                                        ? Icons.keyboard_arrow_up_rounded
+                                        : Icons.keyboard_arrow_down_rounded,
+                                    size: 20,
+                                    color: AppColors.textSecondary,
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+
+                          const SizedBox(height: 10),
+
+                          // Ringkasan Total Nota, Item, Omzet, & BON
+                          Row(
+                            children: [
+                              Expanded(
+                                child: _customerStatMini(
+                                  'Transaksi',
+                                  '${recap.totalNota} Nota',
+                                  AppColors.textPrimary,
+                                ),
+                              ),
+                              Expanded(
+                                child: _customerStatMini(
+                                  'Total Barang',
+                                  '${recap.totalQty} Unit${recap.totalBonus > 0 ? " (+${recap.totalBonus})" : ""}',
+                                  AppColors.primary,
+                                ),
+                              ),
+                              Expanded(
+                                child: _customerStatMini(
+                                  'Total Belanja',
+                                  currencyNoDec.format(recap.totalOmzet),
+                                  AppColors.textPrimary,
+                                ),
+                              ),
+                              if (recap.hasBon)
+                                Expanded(
+                                  child: _customerStatMini(
+                                    'Total BON',
+                                    currencyNoDec.format(recap.totalBon),
+                                    AppColors.error,
+                                  ),
+                                ),
+                            ],
+                          ),
+
+                          if (recap.itemQuantities.isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 4,
+                              children: recap.itemQuantities.entries.map((it) {
+                                final bns = recap.itemBonuses[it.key] ?? 0;
+                                return Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: AppColors.background,
+                                    borderRadius: BorderRadius.circular(6),
+                                    border: Border.all(
+                                        color: AppColors.surfaceBorder),
+                                  ),
+                                  child: Text(
+                                    '${it.key}: ${it.value}${bns > 0 ? " (+$bns)" : ""}',
+                                    style: const TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: AppColors.textPrimary,
+                                    ),
+                                  ),
+                                );
+                              }).toList(),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+
+                  // Daftar Lengkap Seluruh Transaksi Pelanggan Ini (termasuk BON + Rincian Item)
+                  if (isExpanded) ...[
+                    const Divider(height: 1, color: AppColors.surfaceBorder),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Rincian ${recap.transactions.length} Transaksi (${recap.customerName}):',
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          ...recap.transactions.map((trx) {
+                            final isBon = trx.isBon;
+                            final isQris = trx.isQris;
+                            final statusColor = isBon
+                                ? AppColors.error
+                                : (isQris ? Colors.blue : AppColors.lunas);
+                            final totalUnits = trx.items
+                                .fold<int>(0, (s, it) => s + it.quantity);
+                            final totalBns = trx.items
+                                .fold<int>(0, (s, it) => s + it.bonus);
+
+                            return InkWell(
+                              borderRadius: BorderRadius.circular(10),
+                              onTap: () {
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) =>
+                                        TransactionDetailPage(transaction: trx),
+                                  ),
+                                ).then((_) => _fetchTransactions());
+                              },
+                              child: Container(
+                                margin: const EdgeInsets.only(bottom: 8),
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: AppColors.background,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: isBon
+                                        ? AppColors.error.withValues(alpha: 0.35)
+                                        : AppColors.surfaceBorder,
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            trx.id_transaksi,
+                                            style: const TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w800,
+                                              color: AppColors.textPrimary,
+                                            ),
+                                          ),
+                                        ),
+                                        if (trx.isOffline)
+                                          Container(
+                                            margin:
+                                                const EdgeInsets.only(right: 5),
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                              vertical: 2,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: Colors.amber.shade100,
+                                              borderRadius:
+                                                  BorderRadius.circular(4),
+                                            ),
+                                            child: Text(
+                                              'Offline',
+                                              style: TextStyle(
+                                                fontSize: 9.5,
+                                                fontWeight: FontWeight.w700,
+                                                color: Colors.amber.shade900,
+                                              ),
+                                            ),
+                                          ),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 7,
+                                            vertical: 2,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: statusColor.withValues(
+                                                alpha: 0.12),
+                                            borderRadius:
+                                                BorderRadius.circular(4),
+                                          ),
+                                          child: Text(
+                                            trx.status.toUpperCase(),
+                                            style: TextStyle(
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.w800,
+                                              color: statusColor,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      '${dateFmt.format(trx.date)}${trx.userName != null && trx.userName!.isNotEmpty ? " • Sales: ${trx.userName}" : ""}',
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                        color: AppColors.textSecondary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    if (trx.items.isEmpty)
+                                      const Text(
+                                        'Rincian produk tidak tersedia',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontStyle: FontStyle.italic,
+                                          color: AppColors.textSecondary,
+                                        ),
+                                      )
+                                    else
+                                      ...trx.items.map((item) {
+                                        return Padding(
+                                          padding:
+                                              const EdgeInsets.only(bottom: 3),
+                                          child: Row(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              const Text(
+                                                '• ',
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  color: AppColors.primary,
+                                                  fontWeight: FontWeight.w700,
+                                                ),
+                                              ),
+                                              Expanded(
+                                                child: Text(
+                                                  '${item.name} (${item.quantity}x${item.bonus > 0 ? " +${item.bonus} bns" : ""})',
+                                                  style: const TextStyle(
+                                                    fontSize: 11.5,
+                                                    color: AppColors.textPrimary,
+                                                  ),
+                                                ),
+                                              ),
+                                              Text(
+                                                currencyNoDec
+                                                    .format(item.subtotal),
+                                                style: const TextStyle(
+                                                  fontSize: 11.5,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: AppColors.textPrimary,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        );
+                                      }),
+                                    const Divider(
+                                        height: 10,
+                                        color: AppColors.surfaceBorder),
+                                    Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Text(
+                                          'Total $totalUnits unit${totalBns > 0 ? " (+$totalBns bns)" : ""}',
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                            color: AppColors.textSecondary,
+                                          ),
+                                        ),
+                                        Text(
+                                          currencyFormat.format(trx.total),
+                                          style: TextStyle(
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w800,
+                                            color: isBon
+                                                ? AppColors.error
+                                                : AppColors.textPrimary,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    if (trx.isBonLunas &&
+                                        trx.tanggalPelunasan != null) ...[
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        'Dilunasi: ${DateFormat('dd MMM yyyy').format(trx.tanggalPelunasan!)}',
+                                        style: const TextStyle(
+                                          fontSize: 10.5,
+                                          color: AppColors.lunas,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            );
+                          }),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            );
+          }),
+
+        const SizedBox(height: 40),
+      ],
+    );
+  }
+
+  Widget _customerChip(String label, String value) {
+    final isSelected = _customerStatusFilter == value;
+    return ChoiceChip(
+      label: Text(
+        label,
+        style: TextStyle(
+          fontSize: 11.5,
+          fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+        ),
+      ),
+      selected: isSelected,
+      onSelected: (_) => setState(() => _customerStatusFilter = value),
+    );
+  }
+
+  Widget _customerStatMini(String label, String value, Color valueColor) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: const TextStyle(
+            fontSize: 10,
+            color: AppColors.textSecondary,
+          ),
+        ),
+        const SizedBox(height: 1),
+        Text(
+          value,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w800,
+            color: valueColor,
+          ),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+      ],
     );
   }
 }

@@ -5,24 +5,369 @@ import 'package:http/http.dart' as http;
 import 'package:kasir_kutacane/config/api_config.dart';
 import 'package:kasir_kutacane/models/Item.dart';
 import 'package:kasir_kutacane/models/stock_group.dart';
+import 'package:kasir_kutacane/models/transaction.dart';
 import 'package:kasir_kutacane/services/auth_service.dart';
 import 'package:kasir_kutacane/services/offline_sync_service.dart';
 import 'package:kasir_kutacane/services/pending_stock_sync_service.dart';
 import 'package:kasir_kutacane/services/supabase_sync_service.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+class StockReconciliationOutput {
+  final List<StockGroup> groups;
+  final Map<String, int> reconciledTerjualByTyunit;
+  final Map<String, int> reconciledSisaByKelompok;
+  final bool wasAdjusted;
+  final List<String> adjustmentNotes;
+
+  StockReconciliationOutput({
+    required this.groups,
+    required this.reconciledTerjualByTyunit,
+    required this.reconciledSisaByKelompok,
+    required this.wasAdjusted,
+    required this.adjustmentNotes,
+  });
+}
+
 class StockApiService {
   static String get baseUrl => ApiConfig.baseUrl;
 
+  /// Tanggal baseline perhitungan kumulatif stok sistem v2 sesuai audit historis server
+  static final DateTime auditBaselineDate = DateTime(2026, 11, 10);
+
+  // Cache singkat dalam memori (TTL 3 detik) untuk menghindari request ganda dalam 1 siklus refresh UI
+  static DateTime? _lastFetchTime;
+  static List<Transaction>? _cachedServerTransactions;
+  static Map<String, dynamic>? _cachedFullMonitoring;
+
+  static void invalidateCache() {
+    _lastFetchTime = null;
+    _cachedServerTransactions = null;
+    _cachedFullMonitoring = null;
+  }
+
+  static bool get _isCacheValid =>
+      _lastFetchTime != null &&
+      DateTime.now().difference(_lastFetchTime!).inSeconds < 3;
+
+  /// Helper resolusi kelompok komoditas fisik dari kode varian / nama item
+  static String resolveKelompok(String? tyunit, [String? itemName]) {
+    final code = (tyunit ?? '').toUpperCase().trim();
+    final name = (itemName ?? '').toLowerCase();
+    if (code.contains('BV01') ||
+        code.contains('BV02') ||
+        code.contains('BV03') ||
+        code.contains('BV04') ||
+        code.contains('BV05') ||
+        code.contains('BV06') ||
+        code.contains('BV07') ||
+        name.contains('galon')) {
+      return 'GALON';
+    }
+    if (code.contains('BV08') ||
+        code.contains('BV09') ||
+        code.contains('BV10') ||
+        code.contains('BV11') ||
+        code.contains('BV12') ||
+        code.contains('BV13') ||
+        code.contains('BV25') ||
+        name.contains('600')) {
+      return 'BOTOL_600';
+    }
+    if (code.contains('BV14') ||
+        code.contains('BV15') ||
+        code.contains('BV16') ||
+        code.contains('BV17') ||
+        name.contains('1,5') ||
+        name.contains('1.5') ||
+        name.contains('1500')) {
+      return 'BOTOL_1500';
+    }
+    if (code.contains('BV18') ||
+        code.contains('BV19') ||
+        code.contains('BV20') ||
+        code.contains('BV21') ||
+        code.contains('BV22') ||
+        code.contains('BV23') ||
+        code.contains('BV24') ||
+        code.contains('BV26') ||
+        name.contains('gelas')) {
+      return 'GELAS';
+    }
+    return '';
+  }
+
+  /// Fungsi murni untuk menyinkronkan ulang data ringkasan stok server (`stock-summary`)
+  /// dengan transaksi aktual (`transaksi` sejak 2026-11-10) dan histori `stock-monitoring`
+  /// agar ketidak-sinkronan akibat delete transaksi di backend (bug +terjual) maupun antrean offline
+  /// terkoreksi otomatis di aplikasi mobile.
+  static StockReconciliationOutput reconcileWithAuditData({
+    required List<StockGroup> serverGroups,
+    required List<Transaction> serverTransactions,
+    List<dynamic> monitoringDaily = const [],
+    List<Transaction> offlinePendingTransactions = const [],
+    List<PendingStockEntry> pendingStockEntries = const [],
+  }) {
+    // 1. Hitung total stok masuk historis per kelompok dari monitoring harian (sejak 09 Nov)
+    final Map<String, int> monSumTambahan = {};
+    for (final day in monitoringDaily) {
+      if (day is! Map) continue;
+      final rincian = day['rincian'];
+      if (rincian is! List) continue;
+      for (final r in rincian) {
+        if (r is! Map) continue;
+        final k = (r['kdklp'] ?? '').toString().toUpperCase();
+        if (k.isEmpty) continue;
+        final tmbh = (r['stok_tambahan'] as num?)?.toInt() ??
+            (int.tryParse(r['stok_tambahan']?.toString() ?? '0') ?? 0);
+        monSumTambahan[k] = (monSumTambahan[k] ?? 0) + tmbh;
+      }
+    }
+
+    // 2. Hitung penjualan aktual per varian (tyunit) dan per kelompok dari transaksi nyata (>= 2026-11-10)
+    final Map<String, int> actualByTyunit = {};
+    final Map<String, int> actualByKelompok = {};
+    for (final trx in serverTransactions) {
+      if (trx.date.isBefore(auditBaselineDate)) continue;
+      for (final item in trx.items) {
+        final ty = OfflineSyncService.resolveItemTyunit(
+          item.tyunit,
+          item.name,
+          item.price,
+        ).toUpperCase();
+        final k = resolveKelompok(ty, item.name);
+        final outQty = item.quantity + item.bonus;
+        if (ty.isNotEmpty) {
+          actualByTyunit[ty] = (actualByTyunit[ty] ?? 0) + outQty;
+        }
+        if (k.isNotEmpty) {
+          actualByKelompok[k] = (actualByKelompok[k] ?? 0) + outQty;
+        }
+      }
+    }
+
+    // 3. Tambahkan transaksi offline pending yang belum masuk server (ID & fingerprint belum ada)
+    final Map<String, int> unmergedOfflineByKelompok = {};
+    final Map<String, int> unmergedOfflineByTyunit = {};
+    for (final pendingTrx in offlinePendingTransactions) {
+      final existsOnServer = serverTransactions.any(
+        (srv) => OfflineSyncService.isSameTransaction(pendingTrx, srv),
+      );
+      if (existsOnServer) continue;
+
+      for (final item in pendingTrx.items) {
+        final ty = OfflineSyncService.resolveItemTyunit(
+          item.tyunit,
+          item.name,
+          item.price,
+        ).toUpperCase();
+        final k = resolveKelompok(ty, item.name);
+        final outQty = item.quantity + item.bonus;
+        if (ty.isNotEmpty) {
+          unmergedOfflineByTyunit[ty] =
+              (unmergedOfflineByTyunit[ty] ?? 0) + outQty;
+          if (!pendingTrx.date.isBefore(auditBaselineDate)) {
+            actualByTyunit[ty] = (actualByTyunit[ty] ?? 0) + outQty;
+          }
+        }
+        if (k.isNotEmpty) {
+          unmergedOfflineByKelompok[k] =
+              (unmergedOfflineByKelompok[k] ?? 0) + outQty;
+          if (!pendingTrx.date.isBefore(auditBaselineDate)) {
+            actualByKelompok[k] = (actualByKelompok[k] ?? 0) + outQty;
+          }
+        }
+      }
+    }
+
+    // 4. Tambahkan pasokan stok offline yang belum tersinkron ke server
+    final Map<String, int> pendingMasukByKelompok = {};
+    for (final entry in pendingStockEntries) {
+      final k = entry.kdklp.toUpperCase();
+      if (entry.jenisAksi == 'TAMBAH_PASOKAN') {
+        pendingMasukByKelompok[k] =
+            (pendingMasukByKelompok[k] ?? 0) + entry.jumlah;
+      }
+    }
+
+    // 5. Rekonsiliasi tiap kelompok komoditas
+    final List<StockGroup> reconciledGroups = [];
+    final Map<String, int> reconciledTerjualByTyunit = {};
+    final Map<String, int> reconciledSisaByKelompok = {};
+    final List<String> notes = [];
+    bool wasAdjusted = false;
+
+    for (final g in serverGroups) {
+      final k = g.kelompok.toUpperCase();
+      final pendingIn = pendingMasukByKelompok[k] ?? 0;
+      final pendingOut = unmergedOfflineByKelompok[k] ?? 0;
+      final monTambahan = monSumTambahan[k] ?? 0;
+
+      // Cek apakah sistem berjalan dalam mode kumulatif penuh sejak 09 Nov
+      // (belum pernah di-reset ke saldo shift baru). Jika monTambahan == 0 (misal gagal fetch monitoring),
+      // jangan koreksi terjual kumulatif kecuali ada selisih pending offline.
+      final bool isCumulativeMode = monTambahan > 0 &&
+          (g.stockAwal == monTambahan ||
+              (g.stockAwal + pendingIn) == (monTambahan + pendingIn));
+
+      final int effectiveStockAwal = g.stockAwal + pendingIn;
+      int effectiveTotalTerjual;
+      List<StockVariantDetail> effectiveRincian;
+
+      if (isCumulativeMode && actualByKelompok.containsKey(k)) {
+        final actualTerj = actualByKelompok[k]!;
+        if (g.totalTerjual != actualTerj) {
+          wasAdjusted = true;
+          notes.add(
+            '$k terjual server (${g.totalTerjual}) disinkronkan ke transaksi aktual ($actualTerj)',
+          );
+        }
+        effectiveTotalTerjual = actualTerj;
+        effectiveRincian = g.rincianProduk.map((v) {
+          final ty = v.tyunit.toUpperCase();
+          final actualVarTerj = actualByTyunit[ty] ?? 0;
+          if (v.terjual != actualVarTerj) {
+            wasAdjusted = true;
+          }
+          reconciledTerjualByTyunit[ty] = actualVarTerj;
+          return StockVariantDetail(
+            tyunit: v.tyunit,
+            namaProduk: v.namaProduk,
+            harga: v.harga,
+            terjual: actualVarTerj,
+          );
+        }).toList();
+      } else {
+        effectiveTotalTerjual = g.totalTerjual + pendingOut;
+        effectiveRincian = g.rincianProduk.map((v) {
+          final ty = v.tyunit.toUpperCase();
+          final adjTerj = v.terjual + (unmergedOfflineByTyunit[ty] ?? 0);
+          reconciledTerjualByTyunit[ty] = adjTerj;
+          return StockVariantDetail(
+            tyunit: v.tyunit,
+            namaProduk: v.namaProduk,
+            harga: v.harga,
+            terjual: adjTerj,
+          );
+        }).toList();
+        if (pendingOut > 0 || pendingIn > 0) {
+          wasAdjusted = true;
+        }
+      }
+
+      final int effectiveSisa =
+          (effectiveStockAwal - effectiveTotalTerjual).clamp(0, 999999);
+      reconciledSisaByKelompok[k] = effectiveSisa;
+
+      reconciledGroups.add(
+        StockGroup(
+          kelompok: g.kelompok,
+          displayName: g.displayName,
+          unitName: g.unitName,
+          stockAwal: effectiveStockAwal,
+          totalTerjual: effectiveTotalTerjual,
+          sisaStock: effectiveSisa,
+          jumlahProduk: g.jumlahProduk,
+          rincianProduk: effectiveRincian,
+        ),
+      );
+    }
+
+    return StockReconciliationOutput(
+      groups: reconciledGroups,
+      reconciledTerjualByTyunit: reconciledTerjualByTyunit,
+      reconciledSisaByKelompok: reconciledSisaByKelompok,
+      wasAdjusted: wasAdjusted,
+      adjustmentNotes: notes,
+    );
+  }
+
+  static Future<List<Transaction>> _fetchTransactionsForAudit(
+      Map<String, String> headers) async {
+    if (_isCacheValid && _cachedServerTransactions != null) {
+      return _cachedServerTransactions!;
+    }
+    final res = await http
+        .get(ApiConfig.transaksiUri, headers: headers)
+        .timeout(const Duration(seconds: 6));
+    if (res.statusCode == 200) {
+      final List<dynamic> data = jsonDecode(res.body);
+      final parsed = data
+          .map<Transaction>((j) => Transaction.fromJson(j as Map<String, dynamic>))
+          .toList();
+      _cachedServerTransactions = parsed;
+      _lastFetchTime = DateTime.now();
+      return parsed;
+    }
+    throw Exception('Gagal fetch transaksi audit (${res.statusCode})');
+  }
+
+  static Future<Map<String, dynamic>?> _fetchFullMonitoringForAudit(
+      Map<String, String> headers) async {
+    if (_isCacheValid && _cachedFullMonitoring != null) {
+      return _cachedFullMonitoring;
+    }
+    final res = await http
+        .get(ApiConfig.stockMonitoringUri, headers: headers)
+        .timeout(const Duration(seconds: 6));
+    if (res.statusCode == 200) {
+      final decoded = jsonDecode(res.body);
+      if (decoded is Map<String, dynamic>) {
+        _cachedFullMonitoring = decoded;
+        _lastFetchTime = DateTime.now();
+        return decoded;
+      }
+    }
+    return null;
+  }
+
+  /// Menjalankan rekonsiliasi stok menyeluruh terhadap transaksi aktual, monitoring, dan antrean offline
+  static Future<StockReconciliationOutput?> _reconcileGroupsFromServer(
+    List<StockGroup> serverGroups,
+    Map<String, String> headers,
+  ) async {
+    try {
+      final results = await Future.wait<dynamic>([
+        _fetchTransactionsForAudit(headers),
+        _fetchFullMonitoringForAudit(headers),
+        OfflineSyncService.getPendingTransactions(),
+        PendingStockSyncService.getPendingEntries(),
+      ]);
+
+      final serverTrx = results[0] as List<Transaction>;
+      final monData = results[1] as Map<String, dynamic>?;
+      final offlineTrx = results[2] as List<Transaction>;
+      final pendingStock = results[3] as List<PendingStockEntry>;
+      final dailyList = (monData?['daily'] as List?) ?? const [];
+
+      final reconciled = reconcileWithAuditData(
+        serverGroups: serverGroups,
+        serverTransactions: serverTrx,
+        monitoringDaily: dailyList,
+        offlinePendingTransactions: offlineTrx,
+        pendingStockEntries: pendingStock,
+      );
+
+      if (reconciled.wasAdjusted) {
+        debugPrint(
+          'StockAuditReconciliation diterapkan: ${reconciled.adjustmentNotes.join("; ")}',
+        );
+      }
+      return reconciled;
+    } catch (e) {
+      debugPrint('Rekonsiliasi audit dilewati ($e), menggunakan data server langsung.');
+      return null;
+    }
+  }
+
   /// 1. Ambil Ringkasan Lengkap Kelompok Komoditas Fisik (Stok Awal, Terjual, Sisa, Rincian Varian)
-  /// Stok awal yang diinput oleh Admin berlaku sebagai kuota bersama (shared pool) untuk seluruh sales.
+  /// Otomatis disinkronkan dengan hasil audit transaksi & monitoring apabila ada selisih di server.
   static Future<List<StockGroup>> fetchStockSummary() async {
     try {
       final uri = Uri.parse('$baseUrl/stock-summary');
       final headers = await AuthService.getAuthHeaders();
       final response = await http
           .get(uri, headers: headers)
-          .timeout(const Duration(seconds: 3));
+          .timeout(const Duration(seconds: 4));
 
       if (response.statusCode == 200) {
         final dynamic decoded = jsonDecode(response.body);
@@ -36,9 +381,12 @@ class StockApiService {
           list = [];
         }
 
-        return list
+        final rawGroups = list
             .map((json) => StockGroup.fromJson(json as Map<String, dynamic>))
             .toList();
+
+        final reconciled = await _reconcileGroupsFromServer(rawGroups, headers);
+        return reconciled?.groups ?? rawGroups;
       } else {
         throw Exception('Server merespons kode ${response.statusCode}');
       }
@@ -85,6 +433,7 @@ class StockApiService {
           .timeout(const Duration(seconds: 5));
 
       if (response.statusCode == 200 || response.statusCode == 201) {
+        invalidateCache();
         final decoded = jsonDecode(response.body);
 
         // Sinkronkan ke Supabase & cache lokal secara non-blocking
@@ -175,6 +524,7 @@ class StockApiService {
           .timeout(const Duration(seconds: 5));
 
       if (res.statusCode == 200 || res.statusCode == 201) {
+        invalidateCache();
         final decoded = jsonDecode(res.body);
 
         // Sinkronkan ke Supabase & cache lokal
@@ -236,7 +586,7 @@ class StockApiService {
     };
   }
 
-  /// 3. Ambil Rincian Barang Terjual Hari Ini (per varian)
+  /// 3. Ambil Rincian Barang Terjual (per varian), disinkronkan dengan transaksi aktual
   static Future<Map<String, dynamic>> fetchStockTerjual({
     String? kelompok,
   }) async {
@@ -246,10 +596,47 @@ class StockApiService {
 
       final uri = Uri.parse('$baseUrl/stock-terjual').replace(queryParameters: queryParams.isEmpty ? null : queryParams);
       final headers = await AuthService.getAuthHeaders();
-      final response = await http.get(uri, headers: headers).timeout(const Duration(seconds: 3));
+      final response = await http.get(uri, headers: headers).timeout(const Duration(seconds: 4));
 
       if (response.statusCode == 200) {
-        return jsonDecode(response.body) as Map<String, dynamic>;
+        final decoded = Map<String, dynamic>.from(jsonDecode(response.body) as Map);
+        // Sinkronkan terjual tiap varian dengan hasil rekonsiliasi audit
+        try {
+          final groups = await fetchStockSummary();
+          final Map<String, int> reconciledVarMap = {};
+          int totalAll = 0;
+          for (final g in groups) {
+            totalAll += g.totalTerjual;
+            for (final v in g.rincianProduk) {
+              reconciledVarMap[v.tyunit.toUpperCase()] = v.terjual;
+            }
+          }
+
+          if (reconciledVarMap.isNotEmpty && decoded['items'] is List) {
+            int filteredSum = 0;
+            final List<dynamic> updatedItems = (decoded['items'] as List).map((raw) {
+              if (raw is! Map) return raw;
+              final item = Map<String, dynamic>.from(raw);
+              final ty = (item['tyunit'] ?? '').toString().toUpperCase();
+              if (reconciledVarMap.containsKey(ty)) {
+                item['terjual'] = reconciledVarMap[ty]!;
+              }
+              final val = (item['terjual'] as num?)?.toInt() ??
+                  (int.tryParse(item['terjual']?.toString() ?? '0') ?? 0);
+              filteredSum += val;
+              return item;
+            }).toList();
+
+            decoded['items'] = updatedItems;
+            if (kelompok == null || kelompok.isEmpty) {
+              decoded['total_terjual_keseluruhan'] =
+                  filteredSum > 0 ? filteredSum : totalAll;
+            } else {
+              decoded['total_terjual_keseluruhan'] = filteredSum;
+            }
+          }
+        } catch (_) {}
+        return decoded;
       }
     } catch (e) {
       debugPrint('fetchStockTerjual offline fallback: $e');
@@ -289,15 +676,16 @@ class StockApiService {
       } catch (_) {}
       throw Exception(msg);
     }
+    invalidateCache();
   }
 
-  /// 5. Ambil Daftar 13 Produk Boneva Lengkap dengan Info Kuota & Sisa Fisik Nyata
+  /// 5. Ambil Daftar Produk Boneva Lengkap dengan Info Kuota & Sisa Fisik Hasil Rekonsiliasi
   static Future<List<Item>> fetchProducts() async {
     try {
       final headers = await AuthService.getAuthHeaders();
       final response = await http
           .get(Uri.parse('$baseUrl/products'), headers: headers)
-          .timeout(const Duration(seconds: 3));
+          .timeout(const Duration(seconds: 4));
 
       if (response.statusCode == 200) {
         final List<dynamic> list = jsonDecode(response.body);
@@ -305,26 +693,35 @@ class StockApiService {
             list.map((json) => Item.fromJson(json as Map<String, dynamic>)).toList();
 
         List<Item> finalProducts = products;
-        // Sinkronkan secara ketat dengan kuota fisik dari /stock-summary
+        // Sinkronkan secara ketat kuota, terjual per varian, dan sisa fisik dari rekonsiliasi /stock-summary
         try {
           final groups = await fetchStockSummary();
-          final Map<String, int> groupStockMap = {};
+          final Map<String, StockGroup> groupMap = {};
+          final Map<String, int> variantTerjualMap = {};
           for (final g in groups) {
-            groupStockMap[g.kelompok.toUpperCase()] = g.sisaStock;
+            groupMap[g.kelompok.toUpperCase()] = g;
+            for (final v in g.rincianProduk) {
+              variantTerjualMap[v.tyunit.toUpperCase()] = v.terjual;
+            }
           }
 
           finalProducts = products.map((p) {
             final gKey = p.kelompok.toUpperCase();
-            if (groupStockMap.containsKey(gKey)) {
-              final realGroupStock = groupStockMap[gKey]!;
+            final tyKey = p.tyunit.toUpperCase();
+            final matchedGroup = groupMap[gKey];
+            final realGroupStock = matchedGroup?.sisaStock ?? p.sisaKuota;
+            final realKuota = matchedGroup?.stockAwal ?? p.kuota;
+            final realTerjual = variantTerjualMap[tyKey] ?? p.terjual;
+
+            if (matchedGroup != null || variantTerjualMap.containsKey(tyKey)) {
               return Item(
                 tyunit: p.tyunit,
                 name: p.name,
                 price: p.price,
                 stock: realGroupStock,
                 kelompok: p.kelompok,
-                kuota: p.kuota,
-                terjual: p.terjual,
+                kuota: realKuota,
+                terjual: realTerjual,
                 sisaKuota: realGroupStock,
               );
             }
@@ -332,7 +729,8 @@ class StockApiService {
           }).toList();
         } catch (_) {}
 
-        // Sinkronkan master data & stock ke Supabase Backup secara non-blocking
+        // Simpan cache lokal & sinkronkan master data + stock hasil rekonsiliasi ke Supabase Backup
+        unawaited(OfflineSyncService.cacheProducts(finalProducts));
         unawaited(SupabaseSyncService.syncMasterProducts(finalProducts));
 
         return finalProducts;
@@ -439,8 +837,9 @@ class StockApiService {
     throw Exception('Gagal memuat monitoring stok (${response.statusCode})');
   }
 
-  /// 8. Khusus Admin: Sinkronisasi Ulang Seluruh Tabel Monitoring Stok dari Transaksi
+  /// 8. Khusus Admin: Sinkronisasi Ulang Seluruh Tabel Monitoring Stok dari Transaksi & Update Cache
   static Future<Map<String, dynamic>> syncStockMonitoring() async {
+    invalidateCache();
     final headers = await AuthService.getAuthHeaders();
     final response = await http
         .post(ApiConfig.stockMonitoringSyncUri, headers: headers)
@@ -448,6 +847,13 @@ class StockApiService {
 
     if (response.statusCode == 200 || response.statusCode == 201) {
       final decoded = jsonDecode(response.body);
+      try {
+        final products = await fetchProducts();
+        if (products.isNotEmpty) {
+          await OfflineSyncService.cacheProducts(products);
+          await SupabaseSyncService.syncMasterProducts(products);
+        }
+      } catch (_) {}
       return decoded is Map<String, dynamic> ? decoded : {'success': true};
     }
     throw Exception('Gagal sinkronisasi data monitoring (${response.statusCode})');

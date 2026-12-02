@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:kasir_kutacane/config/api_config.dart';
+import 'package:kasir_kutacane/models/transaction.dart';
 import 'package:kasir_kutacane/models/user_model.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -16,6 +17,61 @@ class AuthService {
 
   static UserModel? get currentUser => _cachedUser;
   static String? get currentToken => _cachedToken;
+
+  /// Memastikan apakah identitas pemilik nota (user_id / sales_name) milik user tertentu.
+  /// Digunakan untuk mengisolasi transaksi offline (lokal & Supabase) agar antar sales tidak tercampur.
+  static bool doesTransactionOwnerMatch({
+    int? trxUserId,
+    String? trxUserName,
+    required UserModel user,
+  }) {
+    if (trxUserId != null && trxUserId > 0) {
+      return trxUserId == user.id;
+    }
+
+    final rawName = (trxUserName ?? '').trim().toLowerCase();
+    if (rawName.isEmpty || rawName == 'null') {
+      return false;
+    }
+
+    final rawNoSpace = rawName.replaceAll(' ', '');
+    final targetName = user.name.trim().toLowerCase();
+    final targetUsername = user.username.trim().toLowerCase();
+    final targetNameNoSpace = targetName.replaceAll(' ', '');
+    final emailPrefix = user.email.contains('@')
+        ? user.email.split('@').first.trim().toLowerCase()
+        : '';
+
+    return rawName == targetName ||
+        (targetUsername.isNotEmpty && rawName == targetUsername) ||
+        (targetNameNoSpace.isNotEmpty && rawNoSpace == targetNameNoSpace) ||
+        (emailPrefix.isNotEmpty && rawName == emailPrefix);
+  }
+
+  static bool doesTransactionBelongToUser(Transaction trx, UserModel user) {
+    return doesTransactionOwnerMatch(
+      trxUserId: trx.userId,
+      trxUserName: trx.userName,
+      user: user,
+    );
+  }
+
+  static bool doesMapBelongToUser(Map<String, dynamic> map, UserModel user) {
+    final rawUid = map['user_id'] ??
+        (map['user'] is Map ? map['user']['id'] : null);
+    final int? parsedUid = rawUid is num
+        ? rawUid.toInt()
+        : int.tryParse(rawUid?.toString() ?? '');
+    final String? rawName = map['user_name']?.toString() ??
+        map['sales_name']?.toString() ??
+        (map['user'] is Map ? map['user']['name']?.toString() : null);
+
+    return doesTransactionOwnerMatch(
+      trxUserId: parsedUid,
+      trxUserName: rawName,
+      user: user,
+    );
+  }
 
   /// Inisialisasi awal saat aplikasi dibuka
   static Future<void> init() async {

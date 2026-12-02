@@ -1,7 +1,7 @@
 class ApiConfig {
-  /// Base URL untuk Development API-v2 (Database: sql_dashboardlo_v2)
+  /// Base URL untuk API-v2 (Database: sql_dashboardlo_v2)
   /// Terisolasi dari database production sql_dashboardlo_com
-  static const String baseUrl = 'https://laravel.fathurrzqn8n.web.id/api-v2';
+  static const String baseUrl = 'https://kencana.ftr-lab.web.id/api-v2';
 
   // Auth endpoints
   static Uri get loginUri => Uri.parse('$baseUrl/login');

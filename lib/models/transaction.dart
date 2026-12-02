@@ -96,6 +96,7 @@ class Transaction {
             : null);
 
     final String? parsedUserName = json['user_name']?.toString() ??
+        json['sales_name']?.toString() ??
         (json['user'] is Map ? json['user']['name']?.toString() : null);
 
     return Transaction(

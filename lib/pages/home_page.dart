@@ -59,11 +59,15 @@ class HomePageState extends State<HomePage> {
 
     final today = DateTime.now();
     final todayStr = DateFormat('yyyy-MM-dd').format(today);
+    final currentUser = AuthService.currentUser ?? await AuthService.getCurrentUser();
+    final isAdmin = currentUser?.isUserAdmin ?? false;
 
-    // 1. Ambil antrean transaksi offline dari penyimpanan lokal HP
+    // 1. Ambil antrean transaksi offline dari penyimpanan lokal HP (terisolasi per sales jika non-admin)
     List<Transaction> offlineToday = [];
     try {
-      final allOffline = await OfflineSyncService.getPendingTransactions();
+      final allOffline = await OfflineSyncService.getPendingTransactions(
+        currentUserOnly: !isAdmin,
+      );
       _pendingOfflineCount = allOffline.length;
       offlineToday = allOffline.where((trx) {
         return DateFormat('yyyy-MM-dd').format(trx.date) == todayStr;
@@ -85,11 +89,20 @@ class HomePageState extends State<HomePage> {
 
       if (response.statusCode == 200) {
         final List<dynamic> data = jsonDecode(response.body);
-        final allServerTransactions = data
+        var allServerTransactions = data
             .map<Transaction>(
               (json) => Transaction.fromJson(json as Map<String, dynamic>),
             )
             .toList();
+
+        // Pengaman ganda di client: pastikan Sales hanya melihat transaksinya sendiri
+        if (!isAdmin && currentUser != null) {
+          allServerTransactions = OfflineSyncService.filterTransactionsForUser(
+            allServerTransactions,
+            currentUser,
+            currentUserOnly: true,
+          );
+        }
 
         // Sinkronkan status pelunasan dengan PelunasanHistoryService
         final historyMap = await PelunasanHistoryService.loadHistory();
@@ -111,12 +124,26 @@ class HomePageState extends State<HomePage> {
           return DateFormat('yyyy-MM-dd').format(trx.date) == todayStr;
         }).toList();
 
-        // Gabungkan transaksi server dan transaksi offline lokal yang belum tersinkron
-        final Set<String> existingIds =
-            serverToday.map((e) => e.id_transaksi).toSet();
-        final unmergedOffline = offlineToday
-            .where((off) => !existingIds.contains(off.id_transaksi))
-            .toList();
+        // Gabungkan transaksi server dan transaksi offline lokal yang BELUM tersinkron
+        // (cocokkan berdasarkan ID maupun fingerprint agar nota duplikat langsung dibersihkan)
+        final List<Transaction> unmergedOffline = [];
+        for (final off in offlineToday) {
+          final existsOnServer = allServerTransactions.any(
+            (srv) => OfflineSyncService.isSameTransaction(off, srv),
+          );
+          if (existsOnServer) {
+            await OfflineSyncService.removePendingTransaction(
+              off.id_transaksi,
+              ownerUserId: off.userId,
+              ownerUserName: off.userName,
+            );
+          } else {
+            unmergedOffline.add(off);
+          }
+        }
+        _pendingOfflineCount = (await OfflineSyncService.getPendingTransactions(
+          currentUserOnly: !isAdmin,
+        )).length;
 
         final merged = [...unmergedOffline, ...serverToday]
           ..sort((a, b) => b.date.compareTo(a.date));
@@ -128,16 +155,42 @@ class HomePageState extends State<HomePage> {
           _loading = false;
         });
 
-        // Muat ringkasan kuota komoditas fisik dari backend baru
+        // Sinkronkan terlebih dahulu transaksi buffer dari Supabase MILIK user aktif saja
         try {
+          await SupabaseSyncService.syncSupabaseTransactionsToServer();
+        } catch (_) {}
+
+        // Khusus Admin: jika masih ada transaksi offline di Supabase milik Sales yang belum buka HP,
+        // tetap tampilkan di daftar sementara hari ini sampai masing-masing Sales menyinkronkannya.
+        if (isAdmin) {
+          try {
+            final sbToday = await SupabaseSyncService.fetchTodayTransactionsFromSupabase(
+              currentUserOnly: false,
+            );
+            final unmergedSb = sbToday.where((sup) {
+              final inMerged = merged.any(
+                (m) => OfflineSyncService.isSameTransaction(sup, m),
+              );
+              return !inMerged;
+            }).toList();
+            if (unmergedSb.isNotEmpty && mounted) {
+              setState(() {
+                _todayTransactions = [...unmergedSb, ...merged]
+                  ..sort((a, b) => b.date.compareTo(a.date));
+              });
+            }
+          } catch (_) {}
+        }
+
+        try {
+          StockApiService.invalidateCache();
           final groups = await StockApiService.fetchStockSummary();
+          // Juga trigger fetchProducts di latar belakang agar cache HP & Supabase munit ikut ter-update
+          unawaited(StockApiService.fetchProducts().then((_) {}, onError: (_) {}));
           if (mounted) {
             setState(() => _stockGroups = groups);
           }
         } catch (_) {}
-
-        // Sinkronkan transaksi buffer dari Supabase ke server utama di latar belakang
-        unawaited(SupabaseSyncService.syncSupabaseTransactionsToServer());
       } else {
         throw Exception('Server error (${response.statusCode})');
       }
@@ -145,20 +198,24 @@ class HomePageState extends State<HomePage> {
       if (!mounted) return;
       debugPrint("Server utama offline ($e), memuat cadangan Supabase & antrean lokal...");
 
-      // 1. Ambil transaksi hari ini dari Supabase cadangan jika ada
+      // 1. Ambil transaksi hari ini dari Supabase cadangan sesuai kepemilikan user (Sales terisolasi)
       List<Transaction> supabaseToday = [];
       try {
         supabaseToday =
-            await SupabaseSyncService.fetchTodayTransactionsFromSupabase();
+            await SupabaseSyncService.fetchTodayTransactionsFromSupabase(
+          currentUserOnly: !isAdmin,
+        );
       } catch (errSupabase) {
         debugPrint("Gagal fetchTodayTransactionsFromSupabase: $errSupabase");
       }
 
-      // 2. Gabungkan transaksi lokal dan Supabase (hilangkan duplikat)
-      final Set<String> existingLocalIds =
-          offlineToday.map((e) => e.id_transaksi).toSet();
+      // 2. Gabungkan transaksi lokal dan Supabase (hilangkan duplikat berdasarkan ID/fingerprint & pemilik)
       final unmergedSupabase = supabaseToday
-          .where((sup) => !existingLocalIds.contains(sup.id_transaksi))
+          .where(
+            (sup) => !offlineToday.any(
+              (off) => OfflineSyncService.isSameTransaction(off, sup),
+            ),
+          )
           .toList();
 
       final mergedOffline = [...offlineToday, ...unmergedSupabase]

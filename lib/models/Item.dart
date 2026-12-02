@@ -111,12 +111,14 @@ class Item {
         code.contains('BV11') ||
         code.contains('BV12') ||
         code.contains('BV13') ||
+        code.contains('BV25') ||
         code == '8' ||
         code == '9' ||
         code == '10' ||
         code == '11' ||
         code == '12' ||
-        code == '13') {
+        code == '13' ||
+        code == '25') {
       return 'BOTOL_600';
     }
     if (code.contains('BV14') ||
@@ -135,12 +137,16 @@ class Item {
         code.contains('BV21') ||
         code.contains('BV22') ||
         code.contains('BV23') ||
+        code.contains('BV24') ||
+        code.contains('BV26') ||
         code == '18' ||
         code == '19' ||
         code == '20' ||
         code == '21' ||
         code == '22' ||
-        code == '23') {
+        code == '23' ||
+        code == '24' ||
+        code == '26') {
       return 'GELAS';
     }
     return '';

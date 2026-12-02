@@ -11,13 +11,13 @@ import 'package:kasir_kutacane/services/offline_sync_service.dart';
 import 'package:kasir_kutacane/services/pending_stock_sync_service.dart';
 import 'package:kasir_kutacane/services/stock_api_service.dart';
 import 'package:kasir_kutacane/services/stock_change_log_service.dart';
+import 'package:kasir_kutacane/services/supabase_sync_service.dart';
 import 'package:kasir_kutacane/theme/app_theme.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 
 /// Ringkasan keluar masuk per komoditas fisik
 class CommodityFlowSummary {
@@ -117,6 +117,7 @@ class StockFlowReportPage extends StatefulWidget {
         code.contains('BV11') ||
         code.contains('BV12') ||
         code.contains('BV13') ||
+        code.contains('BV25') ||
         name.contains('600')) {
       return 'BOTOL_600';
     }
@@ -134,6 +135,8 @@ class StockFlowReportPage extends StatefulWidget {
         code.contains('BV21') ||
         code.contains('BV22') ||
         code.contains('BV23') ||
+        code.contains('BV24') ||
+        code.contains('BV26') ||
         name.contains('gelas')) {
       return 'GELAS';
     }
@@ -164,6 +167,7 @@ class _StockFlowReportPageState extends State<StockFlowReportPage>
   Map<String, dynamic>? _serverWeeklyData;
   Map<String, dynamic>? _serverMonthlyData;
   Map<String, dynamic>? _serverCustomRangeData;
+  Map<String, Map<String, Map<String, int>>> _cleanCarryOverChain = {};
 
   List<StockChangeLog> _allStockLogs = [];
   List<Transaction> _allTransactions = [];
@@ -210,47 +214,60 @@ class _StockFlowReportPageState extends State<StockFlowReportPage>
     });
 
     try {
-      // 0. Sinkronkan antrean penambahan stok offline ke server jika sudah online
+      // 0. Sinkronkan antrean penambahan stok & buffer Supabase sebelum muat laporan
+      StockApiService.invalidateCache();
       try {
         await PendingStockSyncService.syncPendingStockEntries();
       } catch (errSync) {
         debugPrint('Catatan: syncPendingStockEntries ditunda: $errSync');
       }
 
+      // Ambil histori monitoring penuh untuk menyambungkan rantai carry-over yang konsisten
+      try {
+        final fullMon = await StockApiService.fetchStockMonitoring();
+        _buildCleanCarryOverChain(fullMon);
+      } catch (e) {
+        debugPrint('Gagal fetch full monitoring history ($e)');
+      }
+
       // Ambil monitoring dari server API-v2
       try {
-        _serverDailyData = await StockApiService.fetchStockMonitoring(
+        final daily = await StockApiService.fetchStockMonitoring(
           date: _selectedDateStr,
         );
+        _serverDailyData = _applyCleanCarryOverToMonitoring(daily);
       } catch (e) {
         debugPrint('Gagal fetch daily monitoring dari API ($e)');
         _serverDailyData = null;
       }
 
       try {
-        _serverWeeklyData = await StockApiService.fetchStockMonitoring(
+        final weekly = await StockApiService.fetchStockMonitoring(
           startDate: _selectedWeekStartStr,
           endDate: _selectedWeekEndStr,
         );
+        _serverWeeklyData = _applyCleanCarryOverToMonitoring(weekly);
       } catch (e) {
         debugPrint('Gagal fetch weekly monitoring dari API ($e)');
         _serverWeeklyData = null;
       }
 
       try {
-        _serverMonthlyData = await StockApiService.fetchStockMonitoring(
+        final monthly = await StockApiService.fetchStockMonitoring(
           month: _selectedMonthStr,
         );
+        _serverMonthlyData = _applyCleanCarryOverToMonitoring(monthly);
       } catch (e) {
         debugPrint('Gagal fetch monthly monitoring dari API ($e)');
         _serverMonthlyData = null;
       }
 
       try {
-        _serverCustomRangeData = await StockApiService.fetchStockMonitoring(
+        final custom = await StockApiService.fetchStockMonitoring(
           startDate: _customStartDateStr,
           endDate: _customEndDateStr,
         );
+        _serverCustomRangeData = _applyCleanCarryOverToMonitoring(custom);
       } catch (e) {
         debugPrint('Gagal fetch custom range monitoring dari API ($e)');
         _serverCustomRangeData = null;
@@ -271,27 +288,33 @@ class _StockFlowReportPageState extends State<StockFlowReportPage>
           transactions = data
               .map((j) => Transaction.fromJson(j as Map<String, dynamic>))
               .toList();
+          // Gabungkan nota Supabase yang belum sempat disinkronkan oleh masing-masing sales
+          try {
+            final sbList = await SupabaseSyncService.fetchTransactionsFromSupabase(
+              currentUserOnly: false,
+            );
+            for (final sup in sbList) {
+              if (!transactions.any((t) => OfflineSyncService.isSameTransaction(t, sup))) {
+                transactions.add(sup);
+              }
+            }
+          } catch (_) {}
         }
       } catch (errApi) {
         debugPrint('Gagal load transaksi dari server utama ($errApi), coba Supabase...');
         try {
-          final supabase = Supabase.instance.client;
-          final res = await supabase
-              .from('transaksi')
-              .select('*')
-              .order('tanggal', ascending: false);
-          transactions = (res as List)
-              .map((j) => Transaction.fromJson(j as Map<String, dynamic>))
-              .toList();
+          transactions = await SupabaseSyncService.fetchTransactionsFromSupabase(
+            currentUserOnly: false,
+          );
         } catch (errSupabase) {
           debugPrint('Gagal load transaksi dari Supabase ($errSupabase)');
         }
       }
 
-      // Gabungkan dengan transaksi offline pending di smartphone jika ada
+      // Gabungkan dengan transaksi offline pending di smartphone jika ada (anti-duplikat fingerprint)
       final pending = await OfflineSyncService.getPendingTransactions();
       for (final p in pending) {
-        if (!transactions.any((t) => t.id_transaksi == p.id_transaksi)) {
+        if (!transactions.any((t) => OfflineSyncService.isSameTransaction(t, p))) {
           transactions.add(p);
         }
       }
@@ -311,12 +334,146 @@ class _StockFlowReportPageState extends State<StockFlowReportPage>
     }
   }
 
+  /// Membangun rantai carry-over bersih per tanggal & per kelompok dari hari pertama (09 Nov)
+  /// sehingga jika ada selisih carry-over seperti 14->15 Nov (+6) di DB server, seluruh layar mobile tetap sinkron.
+  void _buildCleanCarryOverChain(Map<String, dynamic> fullMonitoring) {
+    final dailyRaw = fullMonitoring['daily'];
+    if (dailyRaw is! List || dailyRaw.isEmpty) return;
+
+    final List<Map<String, dynamic>> sortedDays = dailyRaw
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList()
+      ..sort((a, b) => (a['tanggal'] ?? '').toString().compareTo((b['tanggal'] ?? '').toString()));
+
+    final Map<String, int> runningSisaByKlp = {};
+    final Map<String, Map<String, Map<String, int>>> chain = {};
+
+    for (final day in sortedDays) {
+      final tgl = (day['tanggal'] ?? '').toString();
+      if (tgl.isEmpty) continue;
+      final rincianRaw = day['rincian'];
+      if (rincianRaw is! List) continue;
+
+      final Map<String, Map<String, int>> dayChain = {};
+      for (final rawR in rincianRaw) {
+        if (rawR is! Map) continue;
+        final k = (rawR['kdklp'] ?? '').toString().toUpperCase();
+        if (k.isEmpty) continue;
+
+        final int rawAwal = (rawR['stok_awal'] as num?)?.toInt() ?? 0;
+        final int tmbh = (rawR['stok_tambahan'] as num?)?.toInt() ?? 0;
+        final int terj = (rawR['stock_terjual'] as num?)?.toInt() ?? 0;
+
+        final int cleanAwal =
+            runningSisaByKlp.containsKey(k) ? runningSisaByKlp[k]! : rawAwal;
+        final int cleanSisa = cleanAwal + tmbh - terj;
+        runningSisaByKlp[k] = cleanSisa;
+
+        dayChain[k] = {
+          'stok_awal': cleanAwal,
+          'stok_tambahan': tmbh,
+          'stock_masuk': cleanAwal + tmbh,
+          'stock_terjual': terj,
+          'sisa_stock': cleanSisa,
+        };
+      }
+      chain[tgl] = dayChain;
+    }
+
+    _cleanCarryOverChain = chain;
+  }
+
+  /// Menerapkan rantai carry-over bersih ke payload monitoring (Harian/Mingguan/Bulanan/Rentang)
+  Map<String, dynamic> _applyCleanCarryOverToMonitoring(
+      Map<String, dynamic> rawData) {
+    if (_cleanCarryOverChain.isEmpty) return rawData;
+    final data = Map<String, dynamic>.from(rawData);
+
+    final dailyRaw = data['daily'];
+    final List<String> datesInResponse = [];
+    if (dailyRaw is List) {
+      final updatedDaily = dailyRaw.map((dItem) {
+        if (dItem is! Map) return dItem;
+        final day = Map<String, dynamic>.from(dItem);
+        final tgl = (day['tanggal'] ?? '').toString();
+        final dayChain = _cleanCarryOverChain[tgl];
+        if (dayChain == null) return day;
+
+        datesInResponse.add(tgl);
+        int sumAwal = 0;
+        int sumTambahan = 0;
+        int sumMasuk = 0;
+        int sumTerjual = 0;
+        int sumSisa = 0;
+
+        if (day['rincian'] is List) {
+          final updatedRincian = (day['rincian'] as List).map((rItem) {
+            if (rItem is! Map) return rItem;
+            final r = Map<String, dynamic>.from(rItem);
+            final k = (r['kdklp'] ?? '').toString().toUpperCase();
+            final vals = dayChain[k];
+            if (vals != null) {
+              r['stok_awal'] = vals['stok_awal']!;
+              r['stok_tambahan'] = vals['stok_tambahan']!;
+              r['stock_masuk'] = vals['stock_masuk']!;
+              r['stock_terjual'] = vals['stock_terjual']!;
+              r['sisa_stock'] = vals['sisa_stock']!;
+            }
+            sumAwal += (r['stok_awal'] as num?)?.toInt() ?? 0;
+            sumTambahan += (r['stok_tambahan'] as num?)?.toInt() ?? 0;
+            sumMasuk += (r['stock_masuk'] as num?)?.toInt() ?? 0;
+            sumTerjual += (r['stock_terjual'] as num?)?.toInt() ?? 0;
+            sumSisa += (r['sisa_stock'] as num?)?.toInt() ?? 0;
+            return r;
+          }).toList();
+          day['rincian'] = updatedRincian;
+          day['stok_awal'] = sumAwal;
+          day['stok_tambahan'] = sumTambahan;
+          day['total_masuk'] = sumMasuk;
+          day['total_terjual'] = sumTerjual;
+          day['sisa'] = sumSisa;
+          day['sisa_stock'] = sumSisa;
+        }
+        return day;
+      }).toList();
+      data['daily'] = updatedDaily;
+    }
+
+    // Perbarui ringkasan `per_kelompok` sesuai rentang tanggal dalam respons ini
+    if (data['per_kelompok'] is List && datesInResponse.isNotEmpty) {
+      datesInResponse.sort();
+      final firstDateChain = _cleanCarryOverChain[datesInResponse.first];
+      final lastDateChain = _cleanCarryOverChain[datesInResponse.last];
+
+      final updatedPerKlp = (data['per_kelompok'] as List).map((pItem) {
+        if (pItem is! Map) return pItem;
+        final p = Map<String, dynamic>.from(pItem);
+        final k = (p['kdklp'] ?? '').toString().toUpperCase();
+        final firstVals = firstDateChain?[k];
+        final lastVals = lastDateChain?[k];
+        if (firstVals != null && lastVals != null) {
+          final awalPeriode = firstVals['stok_awal']!;
+          final tmbhPeriode = (p['stok_tambahan'] as num?)?.toInt() ?? 0;
+          final sisaAkhir = lastVals['sisa_stock']!;
+          p['stok_awal'] = awalPeriode;
+          p['stock_masuk'] = awalPeriode + tmbhPeriode;
+          p['sisa_stock'] = sisaAkhir;
+        }
+        return p;
+      }).toList();
+      data['per_kelompok'] = updatedPerKlp;
+    }
+
+    return data;
+  }
+
   /// Reload data harian khusus saat berpindah tanggal di kalender
   Future<void> _loadDailyDataOnly() async {
     try {
       final res = await StockApiService.fetchStockMonitoring(date: _selectedDateStr);
       if (mounted) {
-        setState(() => _serverDailyData = res);
+        setState(() => _serverDailyData = _applyCleanCarryOverToMonitoring(res));
       }
     } catch (e) {
       debugPrint('Gagal load daily data: $e');
@@ -332,7 +489,7 @@ class _StockFlowReportPageState extends State<StockFlowReportPage>
         endDate: _selectedWeekEndStr,
       );
       if (mounted) {
-        setState(() => _serverWeeklyData = res);
+        setState(() => _serverWeeklyData = _applyCleanCarryOverToMonitoring(res));
       }
     } catch (e) {
       debugPrint('Gagal load weekly data: $e');
@@ -345,7 +502,7 @@ class _StockFlowReportPageState extends State<StockFlowReportPage>
     try {
       final res = await StockApiService.fetchStockMonitoring(month: _selectedMonthStr);
       if (mounted) {
-        setState(() => _serverMonthlyData = res);
+        setState(() => _serverMonthlyData = _applyCleanCarryOverToMonitoring(res));
       }
     } catch (e) {
       debugPrint('Gagal load monthly data: $e');
@@ -361,7 +518,7 @@ class _StockFlowReportPageState extends State<StockFlowReportPage>
         endDate: _customEndDateStr,
       );
       if (mounted) {
-        setState(() => _serverCustomRangeData = res);
+        setState(() => _serverCustomRangeData = _applyCleanCarryOverToMonitoring(res));
       }
     } catch (e) {
       debugPrint('Gagal load custom range data: $e');

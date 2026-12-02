@@ -8,8 +8,10 @@ import 'package:kasir_kutacane/models/transaction.dart';
 import 'package:kasir_kutacane/pages/transactionDetail.dart';
 import 'package:kasir_kutacane/services/auth_service.dart';
 import 'package:kasir_kutacane/services/customer_api_service.dart';
+import 'package:kasir_kutacane/services/offline_sync_service.dart';
 import 'package:kasir_kutacane/services/pelunasan_history_service.dart';
 import 'package:kasir_kutacane/services/print.dart';
+import 'package:kasir_kutacane/services/supabase_sync_service.dart';
 import 'package:kasir_kutacane/theme/app_theme.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -81,20 +83,65 @@ class _CustomerReportPageState extends State<CustomerReportPage>
     });
 
     try {
-      // 1. Ambil seluruh transaksi dari server utama
-      final headers = await AuthService.getAuthHeaders();
-      final response = await http
-          .get(ApiConfig.transaksiUri, headers: headers)
-          .timeout(const Duration(seconds: 10));
-
+      final currentUser = await AuthService.getCurrentUser();
+      final isAdmin = currentUser?.isUserAdmin ?? false;
       List<Transaction> serverTransactions = [];
-      if (response.statusCode == 200) {
-        final List<dynamic> data = json.decode(response.body);
-        serverTransactions = data
-            .map<Transaction>(
-              (json) => Transaction.fromJson(json as Map<String, dynamic>),
-            )
-            .toList();
+
+      // 1. Ambil seluruh transaksi dari server utama (dengan fallback Supabase/Offline)
+      try {
+        final headers = await AuthService.getAuthHeaders();
+        final response = await http
+            .get(ApiConfig.transaksiUri, headers: headers)
+            .timeout(const Duration(seconds: 10));
+
+        if (response.statusCode == 200) {
+          final List<dynamic> data = json.decode(response.body);
+          serverTransactions = data
+              .map<Transaction>(
+                (json) => Transaction.fromJson(json as Map<String, dynamic>),
+              )
+              .toList();
+          if (isAdmin) {
+            try {
+              final sbList = await SupabaseSyncService.fetchTransactionsFromSupabase(
+                currentUserOnly: false,
+              );
+              for (final sup in sbList) {
+                if (!serverTransactions.any(
+                    (t) => OfflineSyncService.isSameTransaction(t, sup))) {
+                  serverTransactions.insert(0, sup);
+                }
+              }
+            } catch (_) {}
+          }
+        } else {
+          throw Exception('Server status ${response.statusCode}');
+        }
+      } catch (_) {
+        serverTransactions = await SupabaseSyncService.fetchTransactionsFromSupabase(
+          currentUserOnly: !isAdmin,
+        );
+      }
+
+      if (!isAdmin && currentUser != null) {
+        serverTransactions = OfflineSyncService.filterTransactionsForUser(
+          serverTransactions,
+          currentUser,
+          currentUserOnly: true,
+        );
+      }
+
+      // Gabungkan transaksi offline lokal yang belum terunggah ke server
+      final pending = await OfflineSyncService.getPendingTransactions(
+        currentUserOnly: !isAdmin,
+        filterUser: !isAdmin ? currentUser : null,
+      );
+      for (final p in pending) {
+        if (!serverTransactions
+            .any((t) => OfflineSyncService.isSameTransaction(t, p))) {
+          p.isOffline = true;
+          serverTransactions.insert(0, p);
+        }
       }
 
       // Sinkronkan status pelunasan dengan file history lokal
@@ -141,11 +188,11 @@ class _CustomerReportPageState extends State<CustomerReportPage>
         summary.totalOmzet += trx.total;
         summary.transactions.add(trx);
 
-        if (trx.status.toUpperCase() == 'BON') {
+        if (trx.isBon) {
           summary.notaBon++;
           summary.totalBon += trx.total;
         } else {
-          // LUNAS atau QRIS
+          // LUNAS, BON LUNAS, atau QRIS
           summary.notaLunas++;
           summary.totalLunas += trx.total;
         }
@@ -402,7 +449,7 @@ class _CustomerReportPageState extends State<CustomerReportPage>
                               const SizedBox(height: 8),
                           itemBuilder: (ctx, i) {
                             final trx = summary.transactions[i];
-                            final isBon = trx.status.toUpperCase() == 'BON';
+                            final isBon = trx.isBon;
 
                             return Container(
                               decoration: BoxDecoration(
@@ -475,17 +522,32 @@ class _CustomerReportPageState extends State<CustomerReportPage>
                                       ),
                                     ),
                                     if (trx.items.isNotEmpty) ...[
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        trx.items
-                                            .map((it) => '${it.name} x${it.quantity}')
-                                            .join(', '),
-                                        style: const TextStyle(
-                                          fontSize: 11,
-                                          color: AppColors.textSecondary,
+                                      const SizedBox(height: 4),
+                                      ...trx.items.map(
+                                        (it) => Padding(
+                                          padding: const EdgeInsets.only(bottom: 2),
+                                          child: Row(
+                                            children: [
+                                              Expanded(
+                                                child: Text(
+                                                  '• ${it.name} (${it.quantity}x${it.bonus > 0 ? " +${it.bonus} bns" : ""})',
+                                                  style: const TextStyle(
+                                                    fontSize: 11.5,
+                                                    color: AppColors.textPrimary,
+                                                  ),
+                                                ),
+                                              ),
+                                              Text(
+                                                _currencyFormat.format(it.subtotal),
+                                                style: const TextStyle(
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: AppColors.textSecondary,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
                                         ),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
                                       ),
                                     ],
                                     const SizedBox(height: 4),

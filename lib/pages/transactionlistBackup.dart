@@ -13,6 +13,7 @@ import 'package:kasir_kutacane/services/auth_service.dart';
 import 'package:kasir_kutacane/services/daily_closing_service.dart';
 import 'package:kasir_kutacane/services/offline_sync_service.dart';
 import 'package:kasir_kutacane/services/pelunasan_history_service.dart';
+import 'package:kasir_kutacane/services/supabase_sync_service.dart';
 import 'package:kasir_kutacane/theme/app_theme.dart';
 import 'package:kasir_kutacane/widgets/app_widgets.dart';
 import 'package:path_provider/path_provider.dart';
@@ -88,10 +89,21 @@ class TransactionListPageBackupState extends State<TransactionListPageBackup> {
     }
     setState(() => _isLoading = true);
 
-    // 1. Ambil antrean transaksi offline dari penyimpanan lokal HP
+    final currentUser = _currentUser ?? await AuthService.getCurrentUser();
+    final isAdmin = currentUser?.isUserAdmin ?? false;
+
+    // 1. Ambil antrean transaksi offline dari penyimpanan lokal HP (terisolasi per sales)
     List<Transaction> pendingOffline = [];
     try {
-      pendingOffline = await OfflineSyncService.getPendingTransactions();
+      pendingOffline = await OfflineSyncService.getPendingTransactions(
+        currentUserOnly: !isAdmin,
+        filterUser: !isAdmin ? currentUser : null,
+      );
+      if (isAdmin && _selectedSalesUserId != null) {
+        pendingOffline = pendingOffline
+            .where((t) => t.userId == _selectedSalesUserId)
+            .toList();
+      }
       for (final t in pendingOffline) {
         t.isOffline = true;
       }
@@ -113,11 +125,19 @@ class TransactionListPageBackupState extends State<TransactionListPageBackup> {
       if (response.statusCode == 200) {
         final List<dynamic> data = jsonDecode(response.body);
 
-        final serverTransactions = data
+        var serverTransactions = data
             .map<Transaction>(
               (json) => Transaction.fromJson(json as Map<String, dynamic>),
             )
             .toList();
+
+        if (!isAdmin && currentUser != null) {
+          serverTransactions = OfflineSyncService.filterTransactionsForUser(
+            serverTransactions,
+            currentUser,
+            currentUserOnly: true,
+          );
+        }
 
         // Sinkronkan status pelunasan dengan PelunasanHistoryService
         final historyMap = await PelunasanHistoryService.loadHistory();
@@ -131,11 +151,13 @@ class TransactionListPageBackupState extends State<TransactionListPageBackup> {
           }
         }
 
-        // Gabungkan transaksi server dan offline (tanpa duplikat ID)
-        final Set<String> serverIds =
-            serverTransactions.map((e) => e.id_transaksi).toSet();
+        // Gabungkan transaksi server dan offline (anti-duplikat berdasarkan ID/fingerprint & pemilik)
         final unmergedOffline = pendingOffline
-            .where((off) => !serverIds.contains(off.id_transaksi))
+            .where(
+              (off) => !serverTransactions.any(
+                (srv) => OfflineSyncService.isSameTransaction(off, srv),
+              ),
+            )
             .toList();
 
         final merged = [...unmergedOffline, ...serverTransactions]
@@ -152,13 +174,35 @@ class TransactionListPageBackupState extends State<TransactionListPageBackup> {
       }
     } catch (e) {
       debugPrint("Fetch server error (offline mode): $e");
+      List<Transaction> supabaseOffline = [];
+      try {
+        supabaseOffline = await SupabaseSyncService.fetchTransactionsFromSupabase(
+          currentUserOnly: !isAdmin,
+        );
+        if (isAdmin && _selectedSalesUserId != null) {
+          supabaseOffline = supabaseOffline
+              .where((t) => t.userId == _selectedSalesUserId)
+              .toList();
+        }
+      } catch (_) {}
+
+      final unmergedSb = supabaseOffline
+          .where(
+            (sup) => !pendingOffline.any(
+              (off) => OfflineSyncService.isSameTransaction(off, sup),
+            ),
+          )
+          .toList();
+      final combined = [...pendingOffline, ...unmergedSb]
+        ..sort((a, b) => b.date.compareTo(a.date));
+
       if (!mounted) return;
       setState(() {
-        _transactions = pendingOffline..sort((a, b) => b.date.compareTo(a.date));
+        _transactions = combined;
         _isLoading = false;
       });
       _applyFilter();
-      if (pendingOffline.isEmpty) {
+      if (combined.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Koneksi server terputus: $e'),

@@ -8,6 +8,7 @@ import 'package:kasir_kutacane/models/Item.dart';
 import 'package:kasir_kutacane/models/stock_group.dart';
 import 'package:kasir_kutacane/models/transaction.dart';
 import 'package:kasir_kutacane/models/transactionItem.dart';
+import 'package:kasir_kutacane/models/user_model.dart';
 import 'package:kasir_kutacane/services/auth_service.dart';
 import 'package:kasir_kutacane/services/offline_sync_service.dart';
 import 'package:kasir_kutacane/services/pending_stock_sync_service.dart';
@@ -26,6 +27,7 @@ class SupabaseSyncService {
       ValueNotifier<DatabaseConnectionStatus>(DatabaseConnectionStatus.checking);
 
   static Timer? _statusTimer;
+  static Future<void>? _inFlightSupabaseSync;
 
   static void startMonitoring({Duration interval = const Duration(seconds: 45)}) {
     _statusTimer?.cancel();
@@ -431,10 +433,80 @@ class SupabaseSyncService {
     }
   }
 
+  /// Menyelesaikan user_id yang tepat dari nama sales di Supabase (agar nota Sales
+  /// tidak berubah menjadi milik Admin/sales lain ketika sinkronisasi berjalan).
+  static int? resolveUserIdForSupabaseTransaction(
+    Map<String, dynamic> trxMap,
+    List<UserModel> users, {
+    int? fallbackUserId,
+  }) {
+    final rawUid = trxMap['user_id'];
+    if (rawUid != null) {
+      final parsed = rawUid is num
+          ? rawUid.toInt()
+          : int.tryParse(rawUid.toString());
+      if (parsed != null && parsed > 0) return parsed;
+    }
+
+    final rawName = (trxMap['user_name'] ?? trxMap['sales_name'] ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    final rawNoSpace = rawName.replaceAll(' ', '');
+    if (rawName.isNotEmpty && rawName != 'null' && users.isNotEmpty) {
+      for (final u in users) {
+        final uName = u.name.trim().toLowerCase();
+        final uUsername = u.username.trim().toLowerCase();
+        final uEmailPrefix = u.email.contains('@')
+            ? u.email.split('@').first.trim().toLowerCase()
+            : '';
+        if (rawName == uName ||
+            (uUsername.isNotEmpty && rawName == uUsername) ||
+            (uName.isNotEmpty && rawNoSpace == uName.replaceAll(' ', '')) ||
+            (uEmailPrefix.isNotEmpty && rawName == uEmailPrefix)) {
+          return u.id;
+        }
+      }
+    }
+
+    return fallbackUserId;
+  }
+
+  /// Memastikan apakah satu baris buffer transaksi di Supabase memang milik [user] aktif.
+  static bool isSupabaseRowOwnedByUser(
+    Map<String, dynamic> trxMap,
+    List<UserModel> users,
+    UserModel user,
+  ) {
+    final resolvedUid = resolveUserIdForSupabaseTransaction(trxMap, users);
+    final rawName = (trxMap['user_name'] ?? trxMap['sales_name'])?.toString();
+    return AuthService.doesTransactionOwnerMatch(
+      trxUserId: resolvedUid,
+      trxUserName: rawName,
+      user: user,
+    );
+  }
+
   /// Sinkronisasi otomatis transaksi yang tercatat di Supabase ke Server Utama (Laravel)
   /// dan membersihkan buffer transaksi (transaksi & transaksi_items) di Supabase setelah data cocok.
+  /// ISOLASI PER SALES: Setiap perangkat/user HANYA menyinkronkan nota Supabase miliknya sendiri
+  /// sehingga bearer token pengirim selalu sesuai pemilik asli (Sales 1 / Sales 2 / Admin).
   /// PENTING: Data master stok (munit) TIDAK PERNAH DIHAPUS.
-  static Future<void> syncSupabaseTransactionsToServer() async {
+  static Future<void> syncSupabaseTransactionsToServer() {
+    if (_inFlightSupabaseSync != null) {
+      return _inFlightSupabaseSync!;
+    }
+    final future = _executeSyncSupabaseTransactionsToServer();
+    _inFlightSupabaseSync = future;
+    future.whenComplete(() {
+      if (identical(_inFlightSupabaseSync, future)) {
+        _inFlightSupabaseSync = null;
+      }
+    });
+    return future;
+  }
+
+  static Future<void> _executeSyncSupabaseTransactionsToServer() async {
     // 1. Sinkronkan antrean penambahan / perubahan stok offline (TAMBAH_PASOKAN / SET_STOK_AWAL)
     try {
       await PendingStockSyncService.syncPendingStockEntries();
@@ -442,79 +514,166 @@ class SupabaseSyncService {
       debugPrint('Sync pending stock entries error: $e');
     }
 
-    // 2. Sinkronkan buffer transaksi
+    final currentUser = AuthService.currentUser;
+    if (currentUser == null) return;
+
+    // 2. Sinkronkan buffer transaksi milik user yang sedang login saja
     try {
       final supabase = Supabase.instance.client;
       final trxList = await supabase.from('transaksi').select('*');
       if (trxList.isEmpty) return;
 
-      debugPrint('Ditemukan ${trxList.length} transaksi di buffer Supabase untuk disinkronkan.');
-
       final headers = await AuthService.getAuthHeaders();
       final String apiUrl = '${ApiConfig.baseUrl}/transaksi';
 
-      for (final trxMap in trxList) {
+      // Ambil daftar user & transaksi server sekali untuk resolve user_id + cek duplikat
+      List<UserModel> serverUsers = [];
+      try {
+        serverUsers = await AuthService.fetchUsers();
+      } catch (_) {}
+
+      final ownRows = trxList
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .where((row) => isSupabaseRowOwnedByUser(row, serverUsers, currentUser))
+          .toList();
+
+      if (ownRows.isEmpty) return;
+
+      debugPrint(
+          'Ditemukan ${ownRows.length} transaksi Supabase milik ${currentUser.name} untuk disinkronkan.');
+
+      List<Transaction> serverTransactions = [];
+      bool fetchedServerList = false;
+      try {
+        final listRes = await http
+            .get(Uri.parse(apiUrl), headers: headers)
+            .timeout(const Duration(seconds: 6));
+        if (listRes.statusCode == 200) {
+          final dynamic decoded = jsonDecode(listRes.body);
+          if (decoded is List) {
+            serverTransactions = decoded
+                .map<Transaction>((j) => Transaction.fromJson(j as Map<String, dynamic>))
+                .toList();
+            fetchedServerList = true;
+          }
+        }
+      } catch (_) {}
+
+      bool syncedNewTransaction = false;
+
+      for (final trxMap in ownRows) {
         final String idTransaksi = trxMap['id_transaksi']?.toString() ?? '';
         if (idTransaksi.isEmpty) continue;
 
-        // Cek apakah transaksi sudah ada di server utama
-        bool alreadyExists = false;
-        try {
-          final checkRes = await http
-              .get(
-                Uri.parse('$apiUrl?search=$idTransaksi'),
-                headers: headers,
-              )
-              .timeout(const Duration(seconds: 4));
+        final itemsRes = await supabase
+            .from('transaksi_items')
+            .select('*')
+            .eq('id_transaksi', idTransaksi);
+        final List<dynamic> itemsList = itemsRes as List<dynamic>;
 
-          if (checkRes.statusCode == 200) {
-            final dynamic decoded = jsonDecode(checkRes.body);
-            if (decoded is List) {
-              alreadyExists = decoded.any((t) => t['id_transaksi'] == idTransaksi);
-            }
-          }
-        } catch (_) {}
+        final candidateItems = itemsList.map((it) {
+          final itemMap = it as Map<String, dynamic>;
+          return TransactionItem.fromData(
+            name: itemMap['nama_barang']?.toString() ?? '',
+            price: (itemMap['harga'] is num)
+                ? (itemMap['harga'] as num).toDouble()
+                : (double.tryParse(itemMap['harga']?.toString() ?? '0') ?? 0.0),
+            quantity: (itemMap['quantity'] is num)
+                ? (itemMap['quantity'] as num).toInt()
+                : (int.tryParse(itemMap['quantity']?.toString() ?? '1') ?? 1),
+            bonus: (itemMap['bonus'] is num)
+                ? (itemMap['bonus'] as num).toInt()
+                : (int.tryParse(itemMap['bonus']?.toString() ?? '0') ?? 0),
+            tyunit: itemMap['tyunit']?.toString(),
+          );
+        }).toList();
+
+        final resolvedUserId = resolveUserIdForSupabaseTransaction(
+          trxMap,
+          serverUsers,
+          fallbackUserId: currentUser.id,
+        );
+        final resolvedUserName = (trxMap['user_name'] ??
+                trxMap['sales_name'] ??
+                currentUser.name)
+            ?.toString();
+
+        final rawDateStr = trxMap['tanggal']?.toString() ??
+            trxMap['date']?.toString() ??
+            DateTime.now().toIso8601String();
+        final candidateTrx = Transaction(
+          id: idTransaksi,
+          id_transaksi: idTransaksi,
+          customerName: (trxMap['customer_name'] ?? trxMap['customerName'] ?? '').toString(),
+          alamat: (trxMap['alamat'] ?? '').toString(),
+          date: Transaction.parseServerDate(rawDateStr),
+          total: (trxMap['total'] is num)
+              ? (trxMap['total'] as num).toDouble()
+              : (double.tryParse(trxMap['total']?.toString() ?? '0') ?? 0.0),
+          status: (trxMap['status'] ?? 'LUNAS').toString(),
+          items: candidateItems,
+          userId: resolvedUserId,
+          userName: resolvedUserName,
+        );
+
+        // Cek apakah transaksi (pemilik cocok + ID atau Fingerprint identik) sudah ada di server utama
+        bool alreadyExists = fetchedServerList &&
+            serverTransactions.any(
+              (srv) => OfflineSyncService.isSameTransaction(candidateTrx, srv),
+            );
+
+        if (!alreadyExists) {
+          alreadyExists = await OfflineSyncService.checkSameTransactionOnServerById(
+            candidateTrx,
+            idTransaksi,
+            headers,
+          );
+        }
 
         if (alreadyExists) {
-          // Data transaksi sudah masuk dan cocok di server utama -> Hapus buffer di Supabase
+          // Data transaksi sudah masuk dan cocok di server utama -> Hapus buffer milik user ini
           try {
             await supabase.from('transaksi_items').delete().eq('id_transaksi', idTransaksi);
             await supabase.from('transaksi').delete().eq('id_transaksi', idTransaksi);
-            await OfflineSyncService.removePendingTransaction(idTransaksi);
-            debugPrint('Transaksi $idTransaksi sudah ada di Laravel. Buffer Supabase dibersihkan.');
+            await OfflineSyncService.removePendingTransaction(
+              idTransaksi,
+              ownerUserId: resolvedUserId,
+              ownerUserName: resolvedUserName,
+            );
+            debugPrint('Anti-Duplikasi: Transaksi $idTransaksi sudah ada di Laravel. Buffer Supabase dibersihkan.');
           } catch (e) {
             debugPrint('Gagal membersihkan buffer Supabase untuk $idTransaksi: $e');
           }
           continue;
         }
 
-        // Transaksi belum ada di server utama -> Kirim ke Laravel
+        String postId = idTransaksi;
+        if (serverTransactions.any((srv) => srv.id_transaksi.trim() == postId.trim())) {
+          postId = await OfflineSyncService.resolveCollisionFreeTransactionId(
+            candidateTrx.date,
+            postId,
+            serverTransactions,
+          );
+          debugPrint('Tabrakan ID Supabase terdeteksi ($idTransaksi -> $postId)');
+        }
+
+        // Transaksi belum ada di server utama -> Kirim ke Laravel memakai token pemilik transaksi
         try {
-          final itemsRes = await supabase
-              .from('transaksi_items')
-              .select('*')
-              .eq('id_transaksi', idTransaksi);
+          final formattedDate =
+              DateFormat('yyyy-MM-dd HH:mm:ss').format(candidateTrx.date);
 
-          final List<dynamic> itemsList = itemsRes as List<dynamic>;
-
-          final String dateStr = trxMap['tanggal']?.toString() ??
-              trxMap['date']?.toString() ??
-              DateTime.now().toIso8601String();
-          final formattedDate = dateStr.contains('T')
-              ? dateStr.replaceAll('T', ' ').substring(0, 19)
-              : dateStr;
-
-          final payload = {
-            'id_transaksi': idTransaksi,
-            'customerName': trxMap['customer_name'] ?? trxMap['customerName'] ?? '',
-            'customer_name': trxMap['customer_name'] ?? trxMap['customerName'] ?? '',
-            'alamat': trxMap['alamat'] ?? '',
+          Map<String, dynamic> buildPayload(String useId) => {
+            'id_transaksi': useId,
+            'customerName': candidateTrx.customerName,
+            'customer_name': candidateTrx.customerName,
+            'alamat': candidateTrx.alamat,
             'date': formattedDate,
             'tanggal': formattedDate,
-            'user_id': trxMap['user_id'] ?? AuthService.currentUser?.id,
-            'user_name': trxMap['user_name'] ?? trxMap['sales_name'] ?? AuthService.currentUser?.name,
+            'user_id': resolvedUserId,
+            'user_name': resolvedUserName,
             'total': trxMap['total'] ?? 0,
-            'status': trxMap['status'] ?? 'LUNAS',
+            'status': candidateTrx.status,
             if (trxMap['tanggal_pelunasan'] != null)
               'tanggal_pelunasan': trxMap['tanggal_pelunasan'],
             'items': itemsList.map((it) {
@@ -531,25 +690,61 @@ class SupabaseSyncService {
             }).toList(),
           };
 
-          final postRes = await http
+          var postRes = await http
               .post(
                 Uri.parse(apiUrl),
                 headers: headers,
-                body: jsonEncode(payload),
+                body: jsonEncode(buildPayload(postId)),
               )
               .timeout(const Duration(seconds: 10));
 
-          final isDuplicate = postRes.statusCode == 409 ||
+          var isDuplicate = postRes.statusCode == 409 ||
               postRes.body.contains('Duplicate entry') ||
               postRes.body.contains('1062') ||
               postRes.body.toLowerCase().contains('already exists');
 
+          if (isDuplicate) {
+            final sameExists = await OfflineSyncService.checkSameTransactionOnServerById(
+              candidateTrx,
+              postId,
+              headers,
+            );
+            if (!sameExists) {
+              postId = await OfflineSyncService.resolveCollisionFreeTransactionId(
+                candidateTrx.date,
+                postId,
+                serverTransactions,
+              );
+              debugPrint('Retry POST Supabase dengan ID baru akibat tabrakan: $postId');
+              postRes = await http
+                  .post(
+                    Uri.parse(apiUrl),
+                    headers: headers,
+                    body: jsonEncode(buildPayload(postId)),
+                  )
+                  .timeout(const Duration(seconds: 10));
+              isDuplicate = postRes.statusCode == 409 ||
+                  postRes.body.contains('Duplicate entry') ||
+                  postRes.body.contains('1062') ||
+                  postRes.body.toLowerCase().contains('already exists');
+            }
+          }
+
           if (postRes.statusCode == 200 || postRes.statusCode == 201 || isDuplicate) {
-            // Berhasil tersimpan di server utama -> Hapus buffer transaksi di Supabase
+            // Berhasil tersimpan di server utama -> Hapus buffer transaksi di Supabase & lokal
             await supabase.from('transaksi_items').delete().eq('id_transaksi', idTransaksi);
             await supabase.from('transaksi').delete().eq('id_transaksi', idTransaksi);
-            await OfflineSyncService.removePendingTransaction(idTransaksi);
-            debugPrint('Berhasil sync transaksi $idTransaksi ke Laravel & buffer Supabase dihapus.');
+            await OfflineSyncService.removePendingTransaction(
+              idTransaksi,
+              ownerUserId: resolvedUserId,
+              ownerUserName: resolvedUserName,
+            );
+            candidateTrx.id = postId;
+            candidateTrx.id_transaksi = postId;
+            serverTransactions.add(candidateTrx);
+            fetchedServerList = true;
+            syncedNewTransaction = true;
+            debugPrint('Berhasil sync transaksi $postId (user_id=$resolvedUserId) ke Laravel & buffer Supabase dihapus.');
           } else {
             debugPrint('Gagal sync $idTransaksi ke server utama: ${postRes.statusCode} - ${postRes.body}');
           }
@@ -558,70 +753,130 @@ class SupabaseSyncService {
         }
       }
 
-      // Perbarui stok master (munit) di Supabase dengan stok resmi terbaru dari Laravel
-      try {
-        final latestProducts = await StockApiService.fetchProducts();
-        if (latestProducts.isNotEmpty) {
-          await syncMasterProducts(latestProducts);
-          debugPrint('Stok di Supabase munit berhasil disinkronkan kembali dengan data Laravel.');
+      // Perbarui stok master (munit) di Supabase dengan stok hasil rekonsiliasi terbaru
+      if (syncedNewTransaction) {
+        try {
+          StockApiService.invalidateCache();
+          final latestProducts = await StockApiService.fetchProducts();
+          if (latestProducts.isNotEmpty) {
+            await syncMasterProducts(latestProducts);
+            debugPrint('Stok di Supabase munit berhasil disinkronkan kembali dengan data teraudit.');
+          }
+        } catch (e) {
+          debugPrint('Catatan: Gagal memperbarui munit setelah sync: $e');
         }
-      } catch (e) {
-        debugPrint('Catatan: Gagal memperbarui munit setelah sync: $e');
       }
     } catch (e) {
       debugPrint('syncSupabaseTransactionsToServer error: $e');
     }
   }
 
-  /// Mengambil transaksi hari ini dari Supabase cadangan saat server utama offline
-  static Future<List<Transaction>> fetchTodayTransactionsFromSupabase() async {
+  /// Mengambil transaksi dari Supabase cadangan (dengan detail items & sales_name).
+  /// Jika [currentUserOnly] = true dan akun aktif adalah Sales (bukan Admin),
+  /// HANYA mengembalikan transaksi milik Sales tersebut agar nota antar-sales tidak tercampur.
+  static Future<List<Transaction>> fetchTransactionsFromSupabase({
+    bool currentUserOnly = true,
+    bool todayOnly = false,
+  }) async {
     try {
       final supabase = Supabase.instance.client;
       final todayStr = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      final currentUser = AuthService.currentUser;
 
-      final res = await supabase
-          .from('transaksi')
-          .select('*')
-          .gte('tanggal', '$todayStr 00:00:00')
-          .lte('tanggal', '$todayStr 23:59:59')
-          .order('tanggal', ascending: false);
+      final List<dynamic> list = todayOnly
+          ? await supabase
+              .from('transaksi')
+              .select('*')
+              .gte('tanggal', '$todayStr 00:00:00')
+              .order('tanggal', ascending: false)
+          : await supabase
+              .from('transaksi')
+              .select('*')
+              .order('tanggal', ascending: false);
 
-      final List<dynamic> list = res as List<dynamic>;
-      final List<Transaction> transactions = [];
+      List<UserModel> knownUsers = [];
+      if (currentUser != null) {
+        knownUsers.add(currentUser);
+      }
+      if (currentUser != null && currentUser.isUserAdmin) {
+        try {
+          knownUsers = await AuthService.fetchUsers();
+        } catch (_) {}
+      }
 
+      final List<Map<String, dynamic>> filteredRows = [];
       for (final raw in list) {
         final map = Map<String, dynamic>.from(raw as Map);
-        final idTrx = map['id_transaksi']?.toString() ?? '';
+        final rawDate = map['tanggal']?.toString() ?? map['date']?.toString();
+        final date = Transaction.parseServerDate(rawDate);
+        if (todayOnly && DateFormat('yyyy-MM-dd').format(date) != todayStr) {
+          continue;
+        }
+        if (currentUserOnly &&
+            currentUser != null &&
+            !currentUser.isUserAdmin &&
+            !isSupabaseRowOwnedByUser(map, knownUsers, currentUser)) {
+          continue;
+        }
+        filteredRows.add(map);
+      }
 
-        List<TransactionItem> items = [];
+      if (filteredRows.isEmpty) return [];
+
+      final List<String> idList = filteredRows
+          .map((m) => (m['id_transaksi'] ?? '').toString())
+          .where((id) => id.isNotEmpty)
+          .toList();
+
+      final Map<String, List<TransactionItem>> itemsByTrx = {};
+      if (idList.isNotEmpty) {
         try {
           final itemsRes = await supabase
               .from('transaksi_items')
               .select('*')
-              .eq('id_transaksi', idTrx);
+              .inFilter('id_transaksi', idList);
           for (final it in (itemsRes as List)) {
-            items.add(TransactionItem.fromData(
-              name: it['nama_barang']?.toString() ?? '',
-              price: (it['harga'] is num)
-                  ? (it['harga'] as num).toDouble()
-                  : (double.tryParse(it['harga']?.toString() ?? '0') ?? 0.0),
-              quantity: (it['quantity'] is num)
-                  ? (it['quantity'] as num).toInt()
-                  : (int.tryParse(it['quantity']?.toString() ?? '1') ?? 1),
-              bonus: (it['bonus'] is num)
-                  ? (it['bonus'] as num).toInt()
-                  : (int.tryParse(it['bonus']?.toString() ?? '0') ?? 0),
-              tyunit: it['tyunit']?.toString(),
-            ));
+            final tid = it['id_transaksi']?.toString() ?? '';
+            if (tid.isEmpty) continue;
+            itemsByTrx.putIfAbsent(tid, () => []).add(
+                  TransactionItem.fromData(
+                    name: it['nama_barang']?.toString() ?? '',
+                    price: (it['harga'] is num)
+                        ? (it['harga'] as num).toDouble()
+                        : (double.tryParse(it['harga']?.toString() ?? '0') ?? 0.0),
+                    quantity: (it['quantity'] is num)
+                        ? (it['quantity'] as num).toInt()
+                        : (int.tryParse(it['quantity']?.toString() ?? '1') ?? 1),
+                    bonus: (it['bonus'] is num)
+                        ? (it['bonus'] as num).toInt()
+                        : (int.tryParse(it['bonus']?.toString() ?? '0') ?? 0),
+                    tyunit: it['tyunit']?.toString(),
+                  ),
+                );
           }
         } catch (_) {}
+      }
 
+      final List<Transaction> transactions = [];
+      for (final map in filteredRows) {
+        final idTrx = map['id_transaksi']?.toString() ?? '';
+        final rawDate = map['tanggal']?.toString() ?? map['date']?.toString();
+        final date = Transaction.parseServerDate(rawDate);
         final double total = (map['total'] is num)
             ? (map['total'] as num).toDouble()
             : (double.tryParse(map['total']?.toString() ?? '0') ?? 0.0);
-
-        final rawDate = map['tanggal']?.toString() ?? map['date']?.toString();
-        final date = Transaction.parseServerDate(rawDate);
+        DateTime? pelunasan;
+        if (map['tanggal_pelunasan'] != null &&
+            map['tanggal_pelunasan'].toString().isNotEmpty &&
+            map['tanggal_pelunasan'].toString() != 'null') {
+          pelunasan = Transaction.parseServerDate(map['tanggal_pelunasan'].toString());
+        }
+        final resolvedUid = resolveUserIdForSupabaseTransaction(
+          map,
+          knownUsers,
+        );
+        final rawUserName =
+            map['sales_name']?.toString() ?? map['user_name']?.toString();
 
         transactions.add(Transaction(
           id: idTrx,
@@ -631,16 +886,28 @@ class SupabaseSyncService {
           date: date,
           total: total,
           status: map['status']?.toString() ?? 'LUNAS',
-          items: items,
+          tanggalPelunasan: pelunasan,
+          items: itemsByTrx[idTrx] ?? [],
           isOffline: true,
-          userName: map['sales_name']?.toString() ?? map['user_name']?.toString(),
+          userId: resolvedUid,
+          userName: rawUserName,
         ));
       }
 
       return transactions;
     } catch (e) {
-      debugPrint('Gagal fetchTodayTransactionsFromSupabase: $e');
+      debugPrint('Gagal fetchTransactionsFromSupabase: $e');
       return [];
     }
+  }
+
+  /// Mengambil transaksi hari ini dari Supabase cadangan saat server utama offline
+  static Future<List<Transaction>> fetchTodayTransactionsFromSupabase({
+    bool currentUserOnly = true,
+  }) {
+    return fetchTransactionsFromSupabase(
+      currentUserOnly: currentUserOnly,
+      todayOnly: true,
+    );
   }
 }

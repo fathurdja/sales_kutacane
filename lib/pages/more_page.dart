@@ -848,7 +848,9 @@ class _MorePageState extends State<MorePage> {
               child: Padding(
                 padding: const EdgeInsets.all(AppSpacing.xl),
                 child: FutureBuilder<List<Transaction>>(
-                  future: OfflineSyncService.getPendingTransactions(),
+                  future: OfflineSyncService.getPendingTransactions(
+                    currentUserOnly: true,
+                  ),
                   builder: (context, snapshot) {
                     final pending = snapshot.data ?? [];
 
@@ -1535,7 +1537,7 @@ class _MorePageState extends State<MorePage> {
             Text(
               'Kencana Cahaya Amanah\n'
               'JL. Kenangan No. 183 Gorontalo\n\n'
-              'Versi 3.1.0 (Build 4)',
+              'Versi 3.2.4 (Build 9)',
               style: TextStyle(
                 fontSize: 14,
                 color: AppColors.textSecondary,

@@ -12,6 +12,7 @@ import 'package:kasir_kutacane/services/offline_sync_service.dart';
 import 'package:kasir_kutacane/services/pelunasan_history_service.dart';
 import 'package:kasir_kutacane/services/print.dart';
 import 'package:kasir_kutacane/services/printerBluetooth.dart';
+import 'package:kasir_kutacane/services/supabase_sync_service.dart';
 import 'package:kasir_kutacane/theme/app_theme.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -156,11 +157,23 @@ class _PelunasanPageState extends State<PelunasanPage>
         // Gabungkan juga dengan transaksi offline lokal jika ada yang berstatus BON
         final pending = await OfflineSyncService.getPendingTransactions();
         for (final p in pending) {
-          if (!list.any((t) => t.id_transaksi == p.id_transaksi)) {
+          if (!list.any((t) => OfflineSyncService.isSameTransaction(t, p))) {
             p.isOffline = true;
             list.insert(0, p);
           }
         }
+
+        // Untuk Admin, sertakan juga transaksi BON/QRIS di buffer Supabase yang belum di-sync oleh HP sales
+        try {
+          final sbList = await SupabaseSyncService.fetchTransactionsFromSupabase(
+            currentUserOnly: false,
+          );
+          for (final sup in sbList) {
+            if (!list.any((t) => OfflineSyncService.isSameTransaction(t, sup))) {
+              list.insert(0, sup);
+            }
+          }
+        } catch (_) {}
 
         if (mounted) {
           setState(() {
@@ -176,15 +189,17 @@ class _PelunasanPageState extends State<PelunasanPage>
       debugPrint('Error fetch transaksi: $e, mencoba memuat dari offline/Supabase...');
       try {
         final payments = await PelunasanHistoryService.loadPaymentHistory();
-        final supabase = Supabase.instance.client;
-        final res = await supabase
-            .from('transaksi')
-            .select('*')
-            .order('tanggal', ascending: false);
+        final list = await SupabaseSyncService.fetchTransactionsFromSupabase(
+          currentUserOnly: false,
+        );
 
-        final list = (res as List)
-            .map((json) => Transaction.fromJson(json))
-            .toList();
+        final pending = await OfflineSyncService.getPendingTransactions();
+        for (final p in pending) {
+          if (!list.any((t) => OfflineSyncService.isSameTransaction(t, p))) {
+            p.isOffline = true;
+            list.insert(0, p);
+          }
+        }
 
         final historyMap = await PelunasanHistoryService.loadHistory();
         for (final t in list) {
